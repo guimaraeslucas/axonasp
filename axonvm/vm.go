@@ -4555,6 +4555,7 @@ aspExecLoop:
 			} else if target.Type == VTArray {
 				vm.push(vm.readArrayElement(target, args))
 			} else {
+				vm.raise(vbscript.TypeMismatch, "Type mismatch")
 				vm.push(Value{Type: VTEmpty})
 			}
 

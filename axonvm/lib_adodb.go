@@ -2463,9 +2463,10 @@ func (vm *VM) dispatchADODBCommandPropertyGet(cmd *adodbCommand, member string) 
 func (vm *VM) dispatchADODBCommandPropertySet(cmd *adodbCommand, member string, val Value) bool {
 	switch {
 	case strings.EqualFold(member, "ActiveConnection"):
-		if val.Type == VTNativeObject {
+		switch val.Type {
+		case VTNativeObject:
 			cmd.activeConnection = val.Num
-		} else if val.Type == VTString {
+		case VTString:
 			if connStr := strings.TrimSpace(val.Str); connStr != "" {
 				cmd.activeConnection = vm.adodbImplicitConnectionID(connStr)
 			}

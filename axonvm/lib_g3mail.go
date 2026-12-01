@@ -333,13 +333,14 @@ func (m *G3Mail) DispatchMethod(methodName string, args []Value) Value {
 		} else {
 			arg0 := args[0].String()
 			arg1 := args[1].String()
-			if m.progID == "smtpsvg.mailer" {
+			switch m.progID {
+			case "smtpsvg.mailer":
 				name = arg0
 				email = arg1
-			} else if m.progID == "persits.mailsender" {
+			case "persits.mailsender":
 				email = arg0
 				name = arg1
-			} else {
+			default:
 				if strings.Contains(arg0, "@") && !strings.Contains(arg1, "@") {
 					email = arg0
 					name = arg1

@@ -152,7 +152,7 @@ flowchart TD
 
 ## 5. Phased Rollout & Verification Strategy
 
-### Phase 1: Undefined Procedure Call Validation (`ERR 13` / `800A000D`)
+### Phase 1: Undefined Procedure Call Validation (`ERR 13` / `800A000D`) - Done
 - Update `OpCall` `else` branch in `axonvm/vm.go` (L4557-L4559) and bare-call emission in `axonvm/compiler_stmt_parser.go` (L359-L363 and L917-L935).
 - Run `go test ./axonvm/...` to confirm zero regressions across all existing tests.
 
