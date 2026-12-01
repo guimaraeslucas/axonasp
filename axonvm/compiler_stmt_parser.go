@@ -1070,6 +1070,9 @@ func (c *Compiler) tryOptimizeGlobalIncrementAssignment(rhsStart int, op OpCode,
 	if op != OpSetGlobal || rhsStart < 0 || rhsStart >= len(c.bytecode) {
 		return false
 	}
+	if c.optionExplicit && !c.isGlobalSlotCompileTimeDeclared(idx) {
+		return false
+	}
 	code := c.bytecode[rhsStart:]
 	offset := 3
 	if len(code) == 8 && OpCode(code[3]) == OpCoerceToValue {
@@ -3916,7 +3919,7 @@ func (c *Compiler) emitForLoopStepUpdate(loopVarName string, hasUnitStep bool, u
 			return
 		}
 	}
-	if hasUnitStep && opLoopGet == OpGetGlobal {
+	if hasUnitStep && opLoopGet == OpGetGlobal && (!c.optionExplicit || c.isGlobalSlotCompileTimeDeclared(idxLoopGet)) {
 		if unitStep == 1 {
 			c.emit(OpIncGlobalInt, idxLoopGet)
 			return
@@ -4167,7 +4170,7 @@ func (c *Compiler) parseForToStatement() {
 		)
 		return
 	}
-	if hasUnitStep && opLoopGet == OpGetGlobal && opEndGet == OpGetGlobal {
+	if hasUnitStep && opLoopGet == OpGetGlobal && opEndGet == OpGetGlobal && (!c.optionExplicit || c.isGlobalSlotCompileTimeDeclared(idxLoopGet)) {
 		c.parseForToStatementFastPathGlobal(
 			loopVarName, idxLoopGet, idxEndGet, unitStep,
 			initConst, initIsConst, limitConst, limitIsConst,

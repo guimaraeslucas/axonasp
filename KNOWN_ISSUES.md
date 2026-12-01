@@ -156,12 +156,12 @@ flowchart TD
 - Update `OpCall` `else` branch in `axonvm/vm.go` (L4557-L4559) and bare-call emission in `axonvm/compiler_stmt_parser.go` (L359-L363 and L917-L935).
 - Run `go test ./axonvm/...` to confirm zero regressions across all existing tests.
 
-### Phase 2: Runtime `Option Explicit` Validation (`ERR 500` / `800A01F4`)
+### Phase 2: Runtime `Option Explicit` Validation (`ERR 500` / `800A01F4`) - Done
 - Wire `userGlobalsStart` / `globalSlotDeclared` across `axonvm/vm.go`, `axonvm/vm_pool.go`, `axonvm/script_cache_symbols.go`, and `axonvm/vm_jscript.go`.
 - Update `resolveVar`, `resolveSetVar`, `resolveEraseVar` in `axonvm/compiler.go`, and guard global fast-path/fused opcodes in `axonvm/compiler_stmt_parser.go` and `axonvm/compiler_optimizer.go`.
 - Migrate the two compile-time `Option Explicit` tests to runtime assertions.
 
-### Phase 3: Parity Test Suite & Cross-Binary Verification
+### Phase 3: Parity Test Suite & Cross-Binary Verification - Done
 - Add `axonvm/undefined_call_and_option_explicit_test.go` covering:
   1. Full 8-row x 2-mode IIS Parity Matrix (trapped via `On Error Resume Next` and uncaught `*VMError`).
   2. `Option Explicit` writes (`NoSuchVar = 1`), untaken branches (`If False Then NoSuchVar = 1`), `For i = 1 To 3` without `Dim i`, and non-mutation of LHS (`x = "keep" : On Error Resume Next : x = NoSuchVar`).

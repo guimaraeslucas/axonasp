@@ -1067,6 +1067,11 @@ func (c *Compiler) optimizeFusedLoadBranchPass() bool {
 		if op == OpGetLocal && jumpOp == OpJumpIfFalse {
 			fusedOp = ExtOpJumpLocalIfFalse
 		} else if op == OpGetGlobal && jumpOp == OpJumpIfFalse {
+			gidx := int(binary.BigEndian.Uint16(c.bytecode[i+1 : i+3]))
+			if c.optionExplicit && !c.isGlobalSlotCompileTimeDeclared(gidx) {
+				i += loadSize
+				continue
+			}
 			fusedOp = ExtOpJumpGlobalIfFalse
 		} else if op == OpJSGetName && jumpOp == OpJSJumpIfFalse {
 			fusedOp = ExtOpJSJumpNameIfFalse
@@ -1173,6 +1178,10 @@ func (c *Compiler) optimizeInPlaceMathPass() bool {
 		if op == OpGetLocal && binOp == OpAdd {
 			fusedOp = ExtOpAddLocalConst
 		} else if op == OpGetGlobal && binOp == OpSub {
+			if c.optionExplicit && !c.isGlobalSlotCompileTimeDeclared(int(idx)) {
+				i += loadSize
+				continue
+			}
 			fusedOp = ExtOpSubGlobalConst
 		} else if op == OpGetLocal && binOp == OpConcat {
 			fusedOp = ExtOpConcatLocalConst

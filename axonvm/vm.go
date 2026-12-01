@@ -581,6 +581,8 @@ type VM struct {
 	scriptLCID           int                  // Per-execution LCID set by SetLocale when Session is disabled
 	globalNames          []string             // Global symbol names aligned with Globals slot order.
 	globalNamesHash      uint64               // Fingerprint of globalNames for fast dynamic-cache scope validation.
+	userGlobalsStart     int                  // Index of the first user-defined global slot (slots below are intrinsics/builtins/constants).
+	globalSlotDeclared   []bool               // Per-slot declaration bitset for O(1) runtime Option Explicit checks.
 	globalZeroArgFuncs   map[string]bool      // Known zero-arg global Functions for dynamic autocall compatibility.
 	globalZeroArgSubs    map[string]bool      // Known zero-arg global Subs for bare-call compilation.
 	runtimeClassVersion  uint64               // Monotonic version for runtime class metadata invalidation.
@@ -601,16 +603,18 @@ type VM struct {
 	// for Optional parameter default values. -1 means no default for that parameter.
 	funcParamDefaults map[int][]int
 
-	baseBytecode         []byte
-	baseConstants        []Value
-	baseGlobals          []Value
-	baseGlobalTypes      []ValueType
-	baseOptionCompare    int
-	baseOptionExplicit   bool
-	baseGlobalNames      []string
-	baseGlobalNamesLower []string
-	baseGlobalNamesHash  uint64
-	baseEngineMode       EngineMode
+	baseBytecode           []byte
+	baseConstants          []Value
+	baseGlobals            []Value
+	baseGlobalTypes        []ValueType
+	baseOptionCompare      int
+	baseOptionExplicit     bool
+	baseGlobalNames        []string
+	baseGlobalNamesLower   []string
+	baseGlobalNamesHash    uint64
+	baseUserGlobalsStart   int
+	baseGlobalSlotDeclared []bool
+	baseEngineMode         EngineMode
 
 	baseGlobalZeroArgFuncs  map[string]bool
 	baseGlobalZeroArgSubs   map[string]bool
@@ -911,6 +915,8 @@ func NewVM(bytecode []byte, constants []Value, globalCount int) *VM {
 			vm.Globals[constStart+i] = kv.Val
 		}
 	}
+	vm.userGlobalsStart = min(constStart+len(VBSConstants), globalCount)
+	vm.rebuildGlobalSlotDeclared()
 
 	vm.captureBaseProgramState()
 	vm.rebuildGlobalNameIndex()
@@ -933,6 +939,7 @@ func NewVMFromCompiler(compiler *Compiler) *VM {
 	vm := NewVM(compiler.Bytecode(), compiler.Constants(), compiler.GlobalsCount())
 	vm.optionCompare = compiler.optionCompare
 	vm.optionExplicit = compiler.optionExplicit
+	vm.userGlobalsStart = compiler.userGlobalsStart
 	vm.sourceName = compiler.sourceName
 	vm.sourceMap = compiler.sourceMap.Clone()
 	vm.globalNames = append(vm.globalNames[:0], compiler.Globals.names...)
@@ -950,6 +957,7 @@ func NewVMFromCompiler(compiler *Compiler) *VM {
 	maps.Copy(vm.globalZeroArgSubs, compiler.globalZeroArgSubs)
 	maps.Copy(vm.declaredGlobals, compiler.declaredGlobals)
 	maps.Copy(vm.constGlobals, compiler.constGlobals)
+	vm.rebuildGlobalSlotDeclared()
 	// Apply VB6 As Type declarations for global variables.
 	vm.applyGlobalVarTypes(compiler.GlobalVarTypes(), compiler.GlobalRecordTypes())
 	// Apply VB6 As Type declarations for local variables (function-scoped).
@@ -982,6 +990,7 @@ func (vm *VM) newExecuteGlobalCompiler(code string) *Compiler {
 	compiler := NewCompiler(code)
 	compiler.optionCompare = vm.optionCompare
 	compiler.optionExplicit = vm.optionExplicit
+	compiler.userGlobalsStart = max(compiler.userGlobalsStart, vm.userGlobalsStart)
 	compiler.SetSourceName(vm.sourceName)
 	for _, name := range vm.globalNames {
 		if strings.TrimSpace(name) == "" {
@@ -1025,6 +1034,7 @@ func (vm *VM) newExecuteLocalCompiler(code string, localSub Value, isEval bool) 
 
 	compiler.optionCompare = vm.optionCompare
 	compiler.optionExplicit = vm.optionExplicit
+	compiler.userGlobalsStart = max(compiler.userGlobalsStart, vm.userGlobalsStart)
 	compiler.SetSourceName(vm.sourceName)
 
 	for _, name := range vm.globalNames {
@@ -1782,6 +1792,7 @@ func (vm *VM) syncExecuteGlobalState(child *VM) {
 	vm.optionCompare = child.optionCompare
 	vm.optionExplicit = child.optionExplicit
 	vm.transactionState = child.transactionState
+	vm.rebuildGlobalSlotDeclared()
 
 	// Sync item maps and other mutable state that might have been updated in the child.
 	vm.runtimeClasses = child.runtimeClasses
@@ -2155,7 +2166,11 @@ aspExecLoop:
 				// Fall through to the main switch handler below.
 			case OpJump:
 				target := int(binary.BigEndian.Uint32(vm.bytecode[vm.ip:]))
-				vm.ip = target
+				if target > vm.ip {
+					vm.ip = target
+				} else {
+					vm.ip += 4
+				}
 				continue
 			case OpForNextFastInt, OpForNextFastGlobalInt:
 				vm.sp = vm.stmtSP
@@ -2192,6 +2207,11 @@ aspExecLoop:
 		case OpGetGlobal:
 			idx := binary.BigEndian.Uint16(vm.bytecode[vm.ip:])
 			vm.ip += 2
+			if !vm.isGlobalSlotDeclared(int(idx)) {
+				vm.raiseUndefinedGlobal(int(idx))
+				vm.push(Value{Type: VTEmpty})
+				continue
+			}
 			val := vm.Globals[idx]
 			if val.Type == VTEmpty && int(idx) < len(vm.globalNames) && strings.HasPrefix(vm.globalNames[idx], "__static_") {
 				val.Interface = "static"
@@ -2207,6 +2227,10 @@ aspExecLoop:
 			idx := binary.BigEndian.Uint16(vm.bytecode[vm.ip:])
 			vm.ip += 2
 			newVal := vm.pop()
+			if !vm.isGlobalSlotDeclared(int(idx)) {
+				vm.raiseUndefinedGlobal(int(idx))
+				continue
+			}
 			// Type enforcement for VB6 As Type declarations.
 			if int(idx) < len(vm.globalTypes) && vm.globalTypes[idx] != VTEmpty {
 				coerced, err := vm.coerceToDeclaredType(newVal, vm.globalTypes[idx])
@@ -2247,6 +2271,10 @@ aspExecLoop:
 		case OpEraseGlobal:
 			idx := binary.BigEndian.Uint16(vm.bytecode[vm.ip:])
 			vm.ip += 2
+			if !vm.isGlobalSlotDeclared(int(idx)) {
+				vm.raiseUndefinedGlobal(int(idx))
+				continue
+			}
 			vm.Globals[idx] = vm.eraseValue(vm.Globals[idx])
 
 		case OpGetClassMember:
@@ -2317,6 +2345,10 @@ aspExecLoop:
 			vm.ip += 2
 			newVal := vm.pop()
 			if vm.skipToNextStmt {
+				continue
+			}
+			if !vm.isGlobalSlotDeclared(int(idx)) {
+				vm.raiseUndefinedGlobal(int(idx))
 				continue
 			}
 			// Type enforcement for VB6 As Type declarations.
@@ -2516,6 +2548,10 @@ aspExecLoop:
 			newVal := vm.pop()
 
 			if destOp == OpSetGlobal {
+				if !vm.isGlobalSlotDeclared(int(destIdx)) {
+					vm.raiseUndefinedGlobal(int(destIdx))
+					continue
+				}
 				if int(destIdx) < len(vm.globalTypes) && vm.globalTypes[destIdx] != VTEmpty {
 					coerced, err := vm.coerceToDeclaredType(newVal, vm.globalTypes[destIdx])
 					if err != nil {
@@ -4356,6 +4392,11 @@ aspExecLoop:
 		case OpArgGlobalRef:
 			idx := int(binary.BigEndian.Uint16(vm.bytecode[vm.ip:]))
 			vm.ip += 2
+			if !vm.isGlobalSlotDeclared(idx) {
+				vm.raiseUndefinedGlobal(idx)
+				vm.push(Value{Type: VTEmpty})
+				continue
+			}
 			vm.push(Value{Type: VTArgRef, Num: int64(idx), Flt: 1.0})
 
 		// OpArgLocalRef pushes a VTArgRef that carries the local slot offset (relative to vm.fp).
@@ -11010,6 +11051,81 @@ func (vm *VM) raiseVMError(vme *VMError) {
 	}
 
 	panic(vme)
+}
+
+// rebuildGlobalSlotDeclared populates the per-slot declaration slice used for
+// O(1) runtime Option Explicit validation without per-instruction map lookups.
+func (vm *VM) rebuildGlobalSlotDeclared() {
+	if vm == nil {
+		return
+	}
+	count := max(len(vm.Globals), len(vm.globalNames))
+	if cap(vm.globalSlotDeclared) < count {
+		vm.globalSlotDeclared = make([]bool, count)
+	} else {
+		vm.globalSlotDeclared = vm.globalSlotDeclared[:count]
+	}
+	useLowerCache := len(vm.globalNames) == len(vm.baseGlobalNamesLower)
+	for i := range count {
+		if i < vm.userGlobalsStart {
+			vm.globalSlotDeclared[i] = true
+			continue
+		}
+		if i >= len(vm.globalNames) {
+			vm.globalSlotDeclared[i] = false
+			continue
+		}
+		var lower string
+		if useLowerCache {
+			lower = vm.baseGlobalNamesLower[i]
+		} else {
+			lower = strings.ToLower(strings.TrimSpace(vm.globalNames[i]))
+		}
+		vm.globalSlotDeclared[i] = vm.declaredGlobals[lower] || vm.constGlobals[lower]
+	}
+}
+
+// isGlobalSlotDeclared reports whether global slot idx is accessible under the
+// current Option Explicit setting.
+func (vm *VM) isGlobalSlotDeclared(idx int) bool {
+	if !vm.optionExplicit || idx < vm.userGlobalsStart {
+		return true
+	}
+	return idx >= 0 && idx < len(vm.globalSlotDeclared) && vm.globalSlotDeclared[idx]
+}
+
+// markGlobalSlotDeclared marks a global slot as declared in both declaredGlobals
+// and the O(1) globalSlotDeclared bitset.
+func (vm *VM) markGlobalSlotDeclared(idx int, name string) {
+	if vm == nil {
+		return
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower != "" {
+		if vm.declaredGlobals == nil {
+			vm.declaredGlobals = make(map[string]bool)
+		}
+		vm.declaredGlobals[lower] = true
+	}
+	if idx >= 0 && idx < len(vm.globalSlotDeclared) {
+		vm.globalSlotDeclared[idx] = true
+		return
+	}
+	vm.rebuildGlobalSlotDeclared()
+}
+
+// raiseUndefinedGlobal raises a runtime VBScript VariableNotDefined (ERR 500)
+// error for an undeclared global slot under Option Explicit.
+func (vm *VM) raiseUndefinedGlobal(idx int) {
+	name := ""
+	if idx >= 0 && idx < len(vm.globalNames) {
+		name = strings.TrimSpace(vm.globalNames[idx])
+	}
+	if name != "" {
+		vm.raise(vbscript.VariableNotDefined, fmt.Sprintf("Variable is undefined: '%s'", name))
+		return
+	}
+	vm.raise(vbscript.VariableNotDefined, "Variable is undefined")
 }
 
 func (vm *VM) raiseASPIndexOutOfRange() {

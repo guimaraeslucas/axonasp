@@ -37,6 +37,7 @@ type evalCachedProgram struct {
 	keyHash         uint64
 	expr            string
 	optionCompare   int
+	optionExplicit  bool
 	globalNamesHash uint64
 	localScopeHash  uint64
 	globalCount     int
@@ -95,10 +96,15 @@ func hashStringSliceFNV1a(values []string) uint64 {
 	return hash
 }
 
-// buildEvalCacheKey hashes expression text with Option Compare mode for fast lookup.
-func buildEvalCacheKey(expr string, optionCompare int) uint64 {
+// buildEvalCacheKey hashes expression text with Option Compare and Option Explicit modes for fast lookup.
+func buildEvalCacheKey(expr string, optionCompare int, optionExplicit bool) uint64 {
 	hash := uint64(fnvOffset64)
 	hash = hashInt64FNV1a(hash, int64(optionCompare))
+	if optionExplicit {
+		hash = hashByteFNV1a(hash, 1)
+	} else {
+		hash = hashByteFNV1a(hash, 0)
+	}
 	hash = hashStringFNV1a(hash, expr)
 	return hash
 }
@@ -119,7 +125,8 @@ func (vm *VM) getOrCompileEvalProgram(expr string, localSub Value) (*evalCachedP
 	}
 
 	optionCompare := vm.optionCompare
-	key := buildEvalCacheKey(expr, optionCompare)
+	optionExplicit := vm.optionExplicit
+	key := buildEvalCacheKey(expr, optionCompare, optionExplicit)
 	localScopeHash := buildLocalScopeHash(localSub)
 	globalScopeHash := vm.globalNamesHash
 	cache := getEvalProgramCache()
@@ -129,6 +136,7 @@ func (vm *VM) getOrCompileEvalProgram(expr string, localSub Value) (*evalCachedP
 		if cached, ok := cache.Get(key); ok && cached != nil {
 			if cached.keyHash == key &&
 				cached.optionCompare == optionCompare &&
+				cached.optionExplicit == optionExplicit &&
 				cached.expr == expr &&
 				cached.globalNamesHash == globalScopeHash &&
 				cached.localScopeHash == localScopeHash {
@@ -147,6 +155,7 @@ func (vm *VM) getOrCompileEvalProgram(expr string, localSub Value) (*evalCachedP
 		keyHash:         key,
 		expr:            expr,
 		optionCompare:   optionCompare,
+		optionExplicit:  optionExplicit,
 		globalNamesHash: globalScopeHash,
 		localScopeHash:  localScopeHash,
 		globalCount:     compiler.GlobalsCount(),

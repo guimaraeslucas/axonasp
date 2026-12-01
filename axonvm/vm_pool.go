@@ -278,6 +278,13 @@ func (vm *VM) captureBaseProgramState() {
 	vm.baseOptionExplicit = vm.optionExplicit
 	vm.baseGlobalNames = vm.globalNames
 	vm.baseGlobalNamesHash = hashStringSliceFNV1a(vm.baseGlobalNames)
+	vm.baseUserGlobalsStart = vm.userGlobalsStart
+	if cap(vm.baseGlobalSlotDeclared) < len(vm.globalSlotDeclared) {
+		vm.baseGlobalSlotDeclared = make([]bool, len(vm.globalSlotDeclared))
+	} else {
+		vm.baseGlobalSlotDeclared = vm.baseGlobalSlotDeclared[:len(vm.globalSlotDeclared)]
+	}
+	copy(vm.baseGlobalSlotDeclared, vm.globalSlotDeclared)
 	vm.baseEngineMode = vm.engineMode
 
 	if vm.baseGlobalZeroArgFuncs == nil {
@@ -345,6 +352,13 @@ func (vm *VM) resetForReuse() {
 	vm.globalNames = vm.baseGlobalNames
 
 	vm.globalNamesHash = hashStringSliceFNV1a(vm.globalNames)
+	vm.userGlobalsStart = vm.baseUserGlobalsStart
+	if cap(vm.globalSlotDeclared) < len(vm.baseGlobalSlotDeclared) {
+		vm.globalSlotDeclared = make([]bool, len(vm.baseGlobalSlotDeclared))
+	} else {
+		vm.globalSlotDeclared = vm.globalSlotDeclared[:len(vm.baseGlobalSlotDeclared)]
+	}
+	copy(vm.globalSlotDeclared, vm.baseGlobalSlotDeclared)
 	vm.runtimeClassVersion = vm.baseRuntimeClassVersion
 	vm.rebuildGlobalNameIndex()
 

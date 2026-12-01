@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -69,12 +70,14 @@ func TestOptionExplicitClassMethodScopeIsolation(t *testing.T) {
 	compileFixture(t, repoFixturePath(t, "www/tests/bug1-repro.asp"))
 }
 
-// TestOptionExplicitStrictEnforcementOutsideClass verifies that Option Explicit still rejects
-// undeclared variables in script scope and in module-level procedures outside Classes.
+// TestOptionExplicitStrictEnforcementOutsideClass verifies that Option Explicit rejects
+// undeclared variables at runtime in script scope and module-level procedures outside Classes,
+// and that the error can be trapped via On Error Resume Next.
 func TestOptionExplicitStrictEnforcementOutsideClass(t *testing.T) {
 	testCases := []struct {
-		name   string
-		source string
+		name          string
+		source        string
+		trappedSource string
 	}{
 		{
 			name: "UndeclaredInStandaloneSub",
@@ -85,6 +88,15 @@ Sub TestSub()
 End Sub
 TestSub
 %>`,
+			trappedSource: `<% Option Explicit %>
+<%
+On Error Resume Next
+Sub TestSub()
+	undeclaredVar = 42
+End Sub
+TestSub
+Response.Write Err.Number
+%>`,
 		},
 		{
 			name: "UndeclaredAtScriptRoot",
@@ -92,22 +104,38 @@ TestSub
 <%
 undeclaredGlobal = "invalid"
 %>`,
+			trappedSource: `<% Option Explicit %>
+<%
+On Error Resume Next
+undeclaredGlobal = "invalid"
+Response.Write Err.Number
+%>`,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			compiler := NewASPCompiler(tc.source)
-			err := compiler.Compile()
+			if err := compiler.Compile(); err != nil {
+				t.Fatalf("expected runtime Option Explicit error, got compile error: %v", err)
+			}
+			vm := NewVMFromCompiler(compiler)
+			vm.SetHost(NewMockHost())
+			err := vm.Run()
 			if err == nil {
-				t.Fatalf("expected a compile error for an undeclared variable outside a Class")
+				t.Fatalf("expected a runtime error for an undeclared variable outside a Class")
 			}
-			var syntaxErr *vbscript.VBSyntaxError
-			if !errors.As(err, &syntaxErr) {
-				t.Fatalf("expected VBScript syntax error, got %T (%v)", err, err)
+			var vme *VMError
+			if !errors.As(err, &vme) {
+				t.Fatalf("expected *VMError, got %T (%v)", err, err)
 			}
-			if syntaxErr.Code != vbscript.VariableNotDefined {
-				t.Fatalf("expected code %d (VariableNotDefined), got %d", vbscript.VariableNotDefined, syntaxErr.Code)
+			if vme.Code != vbscript.VariableNotDefined {
+				t.Fatalf("expected code %d (VariableNotDefined), got %d", vbscript.VariableNotDefined, vme.Code)
+			}
+
+			expectedErrNumber := strconv.Itoa(vbscript.HRESULTFromVBScriptCode(vbscript.VariableNotDefined))
+			if got := runVBSAndGetOutput(t, tc.trappedSource); got != expectedErrNumber {
+				t.Fatalf("expected Err.Number %s under On Error Resume Next, got %q", expectedErrNumber, got)
 			}
 		})
 	}

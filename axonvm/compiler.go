@@ -1517,7 +1517,20 @@ func (c *Compiler) declareConst(name string) {
 	c.constGlobals[lower] = true
 }
 
-// resolveVar looks up a variable and performs Option Explicit validation.
+// isGlobalSlotCompileTimeDeclared reports whether global slot idx is declared at
+// compile time (intrinsics, builtins, predefined constants, Dim/Const/Sub/Function).
+func (c *Compiler) isGlobalSlotCompileTimeDeclared(idx int) bool {
+	if c == nil || c.Globals == nil || idx < 0 || idx >= len(c.Globals.names) {
+		return false
+	}
+	if idx < c.userGlobalsStart {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(c.Globals.names[idx]))
+	return c.declaredGlobals[lower] || c.constGlobals[lower]
+}
+
+// resolveVar looks up a variable and defers Option Explicit undefined checks to runtime.
 func (c *Compiler) resolveVar(name string) (OpCode, int) {
 	lower := strings.ToLower(name)
 
@@ -1555,29 +1568,23 @@ func (c *Compiler) resolveVar(name string) (OpCode, int) {
 			// Class member bodies are exempt from Option Explicit: the name becomes
 			// an implicit procedure-local variable, matching Microsoft VBScript.
 			if c.optionExplicit && !c.insideClassMethod {
-				panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
+				return OpGetGlobal, idx
 			}
 			lidx := c.locals.Add(name)
 			return OpGetLocal, lidx
-		}
-		// Even if not explicitly Dim'ed, if it was used once it exists in SymbolTable.
-		// We only error if Option Explicit is on and it wasn't Dim'ed.
-		// NOTE: Slots below userGlobalsStart are read-only intrinsics/constants and don't need Dim.
-		// Implicit globals (created by ExecuteGlobal at runtime) are also allowed.
-		if c.optionExplicit && idx >= c.userGlobalsStart && !c.declaredGlobals[lower] && !c.implicitGlobals[lower] {
-			panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
 		}
 		return OpGetGlobal, idx
 	}
 
 	// 3. Implicit Declaration check
 	if c.optionExplicit {
-		// Allow implicit global reads for variables that may be created
-		// at runtime via ExecuteGlobal. Classic ASP compatibility: the
-		// ExecuteGlobal statement can inject global variables/functions
-		// that the caller's compiler cannot see at compile time.
+		if c.isLocal && c.insideClassMethod && !c.globalProcedureNames[lower] {
+			lidx := c.locals.Add(name)
+			return OpGetLocal, lidx
+		}
+		// Allocate a global slot without marking implicitGlobals or declaredGlobals so
+		// the VM enforces Option Explicit at runtime (trappable ERR 500).
 		idx := c.Globals.Add(name)
-		c.implicitGlobals[lower] = true
 		return OpGetGlobal, idx
 	}
 
@@ -1696,24 +1703,22 @@ func (c *Compiler) resolveSetVar(name string) (OpCode, int) {
 		// undeclared name creates an implicit procedure-local variable, matching
 		// Microsoft VBScript behavior inside Class methods and property procedures.
 		if c.optionExplicit && !c.insideClassMethod {
-			panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
+			idx := c.Globals.Add(name)
+			return OpSetGlobal, idx
 		}
 		idx := c.locals.Add(name)
 		return OpSetLocal, idx
 	}
 
-	if c.optionExplicit && !c.declaredGlobals[lower] && !c.implicitGlobals[lower] {
-		// Allow assignment to implicit globals that may have been created
-		// at runtime via ExecuteGlobal. Classic ASP compatibility.
-		panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
-	}
-
 	idx := c.Globals.Add(name)
-	c.implicitGlobals[lower] = true
+	if !c.optionExplicit {
+		c.implicitGlobals[lower] = true
+	}
 	return OpSetGlobal, idx
 }
 
-// resolveEraseVar resolves one declared variable slot for an Erase statement.
+// resolveEraseVar resolves one variable slot for an Erase statement, deferring
+// Option Explicit undefined checks to runtime.
 func (c *Compiler) resolveEraseVar(name string) (OpCode, int) {
 	if c.isLocal {
 		if idx, exists := c.locals.Get(name); exists {
@@ -1726,10 +1731,15 @@ func (c *Compiler) resolveEraseVar(name string) (OpCode, int) {
 			return OpEraseClassMember, memberIdx
 		}
 	}
-	if idx, exists := c.Globals.Get(name); exists {
-		return OpEraseGlobal, idx
+	if c.isLocal && (!c.optionExplicit || c.insideClassMethod) {
+		idx := c.locals.Add(name)
+		return OpEraseLocal, idx
 	}
-	panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
+	idx := c.Globals.Add(name)
+	if !c.optionExplicit {
+		c.implicitGlobals[strings.ToLower(name)] = true
+	}
+	return OpEraseGlobal, idx
 }
 
 // resolveConstInitVar resolves the target slot used only for Const declaration initialization.

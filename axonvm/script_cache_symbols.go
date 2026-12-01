@@ -227,26 +227,59 @@ func applyProgramGlobalMetadata(vm *VM, program CachedProgram) {
 	clear(vm.declaredGlobals)
 	clear(vm.constGlobals)
 
+	base := getBaseGlobalDictionary()
 	if len(program.GlobalNames) > 0 {
 		vm.globalNames = program.GlobalNames
 		if len(program.GlobalNamesLower) > 0 {
 			vm.baseGlobalNamesLower = program.GlobalNamesLower
 		}
 		vm.rebuildGlobalNameIndex()
-		for i := range program.DeclaredGlobalNames {
-			name := strings.ToLower(strings.TrimSpace(program.DeclaredGlobalNames[i]))
-			if name != "" {
-				vm.declaredGlobals[name] = true
+		if len(program.DeclaredGlobalNames) > 0 || len(program.ConstGlobalNames) > 0 {
+			for i := range program.DeclaredGlobalNames {
+				name := strings.ToLower(strings.TrimSpace(program.DeclaredGlobalNames[i]))
+				if name != "" {
+					vm.declaredGlobals[name] = true
+				}
 			}
-		}
-		for i := range program.ConstGlobalNames {
-			name := strings.ToLower(strings.TrimSpace(program.ConstGlobalNames[i]))
-			if name != "" {
-				vm.constGlobals[name] = true
+			for i := range program.ConstGlobalNames {
+				name := strings.ToLower(strings.TrimSpace(program.ConstGlobalNames[i]))
+				if name != "" {
+					vm.constGlobals[name] = true
+				}
+			}
+		} else {
+			for key := range base.declared {
+				vm.declaredGlobals[key] = true
+			}
+			for key := range base.constNames {
+				vm.constGlobals[key] = true
+			}
+			for i := range program.GlobalPreludeNames {
+				name := strings.ToLower(strings.TrimSpace(program.GlobalPreludeNames[i]))
+				if name != "" {
+					vm.declaredGlobals[name] = true
+				}
+			}
+			for i := range program.GlobalPreludeConsts {
+				name := strings.ToLower(strings.TrimSpace(program.GlobalPreludeConsts[i]))
+				if name != "" {
+					vm.constGlobals[name] = true
+				}
+			}
+			for i := range program.UserDeclaredGlobals {
+				name := strings.ToLower(strings.TrimSpace(program.UserDeclaredGlobals[i]))
+				if name != "" {
+					vm.declaredGlobals[name] = true
+				}
+			}
+			for i := range program.UserConstGlobals {
+				name := strings.ToLower(strings.TrimSpace(program.UserConstGlobals[i]))
+				if name != "" {
+					vm.constGlobals[name] = true
+				}
 			}
 		}
 	} else {
-		base := getBaseGlobalDictionary()
 		vm.globalNames = vm.globalNames[:0]
 		vm.globalNames = append(vm.globalNames, base.names...)
 		vm.globalNames = append(vm.globalNames, program.GlobalPreludeNames...)
@@ -287,6 +320,8 @@ func applyProgramGlobalMetadata(vm *VM, program CachedProgram) {
 			}
 		}
 	}
+	vm.userGlobalsStart = min(len(base.names)+len(program.GlobalPreludeNames), len(vm.globalNames))
+	vm.rebuildGlobalSlotDeclared()
 
 	clear(vm.globalZeroArgFuncs)
 	for i := range program.GlobalZeroArgFuncs {
