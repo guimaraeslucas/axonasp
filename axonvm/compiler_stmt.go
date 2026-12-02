@@ -44,7 +44,8 @@ func (c *Compiler) patchJumpTo(offsetIndex int, jumpTarget int) {
 	if offsetIndex <= 0 || offsetIndex > len(c.bytecode) {
 		panic("Invalid jump patch offset")
 	}
-	if usesWideJumpOperand(OpCode(c.bytecode[offsetIndex-1])) {
+	if usesWideJumpOperand(OpCode(c.bytecode[offsetIndex-1])) ||
+		(offsetIndex >= 2 && OpCode(c.bytecode[offsetIndex-2]) == OpExtPrefix && usesWideExtJumpOperand(ExtOpCode(c.bytecode[offsetIndex-1]))) {
 		binary.BigEndian.PutUint32(c.bytecode[offsetIndex:], uint32(jumpTarget))
 		return
 	}

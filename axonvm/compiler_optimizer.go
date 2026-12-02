@@ -759,6 +759,26 @@ func (c *Compiler) optimizeLocalCopyPropagationPass() bool {
 			OpJSJumpIfLessFast,
 			OpCall, OpCallMember, OpCallBuiltin, OpJSCall, OpJSCallMember, OpJSTailCall, OpJSTailCallMember, OpJSNew:
 			clear(alias)
+
+		case OpExtPrefix:
+			if ip+1 < len(c.bytecode) {
+				extOp := ExtOpCode(c.bytecode[ip+1])
+				switch extOp {
+				case ExtOpAddLocalConst, ExtOpConcatLocalConst:
+					if ip+4 <= len(c.bytecode) {
+						written := binary.BigEndian.Uint16(c.bytecode[ip+2 : ip+4])
+						delete(alias, written)
+						for k, v := range alias {
+							if v == written {
+								delete(alias, k)
+							}
+						}
+					}
+				case ExtOpJumpLocalIfFalse, ExtOpJumpGlobalIfFalse, ExtOpJSJumpNameIfFalse,
+					ExtOpRaiseEvent, ExtOpResume, ExtOpResumeNext, ExtOpResumeLabel:
+					clear(alias)
+				}
+			}
 		}
 
 		ip = instrEnd
@@ -902,6 +922,20 @@ func collectJumpTargets(bytecode []byte) map[int]struct{} {
 			// (after nameConstIdx(2), limitConstIdx(2)).
 			if ip+8 <= len(bytecode) {
 				targets[int(binary.BigEndian.Uint32(bytecode[ip+4:]))] = struct{}{}
+			}
+		case OpExtPrefix:
+			if size > 0 && ip < len(bytecode) {
+				extOp := ExtOpCode(bytecode[ip])
+				switch extOp {
+				case ExtOpOnErrorGotoLabel, ExtOpResumeLabel:
+					if ip+5 <= len(bytecode) {
+						targets[int(binary.BigEndian.Uint32(bytecode[ip+1:]))] = struct{}{}
+					}
+				case ExtOpJumpLocalIfFalse, ExtOpJumpGlobalIfFalse, ExtOpJSJumpNameIfFalse:
+					if ip+7 <= len(bytecode) {
+						targets[int(binary.BigEndian.Uint32(bytecode[ip+3:]))] = struct{}{}
+					}
+				}
 			}
 		}
 		ip += size

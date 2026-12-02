@@ -61,6 +61,7 @@ const (
 	TypeMismatch                                     VBSyntaxErrorCode = 13
 	OutOfStringSpace                                 VBSyntaxErrorCode = 14
 	CannotPerformTheRequestedOperation               VBSyntaxErrorCode = 17
+	ResumeWithoutError                               VBSyntaxErrorCode = 20
 	StackOverflow                                    VBSyntaxErrorCode = 28
 	UndefinedSubProcedureOrFunction                  VBSyntaxErrorCode = 35
 	ErrorLoadingDLL                                  VBSyntaxErrorCode = 48
@@ -188,6 +189,7 @@ var VBScriptErrorMessages = map[VBSyntaxErrorCode]string{
 	TypeMismatch:                                 "Type mismatch",
 	OutOfStringSpace:                             "Out of string space (overflow)",
 	CannotPerformTheRequestedOperation:           "cannot perform the requested operation",
+	ResumeWithoutError:                           "Resume without error",
 	StackOverflow:                                "Stack overflow",
 	UndefinedSubProcedureOrFunction:              "Undefined SUB procedure or Function",
 	ErrorLoadingDLL:                              "Error loading DLL",

@@ -2525,6 +2525,27 @@ func (c *Compiler) emitExt(op ExtOpCode, operands ...int) int {
 	return pos
 }
 
+// emitExtJump emits one extended opcode carrying a single 32-bit absolute bytecode target
+// and returns the byte offset of that target operand for forward-jump patching.
+func (c *Compiler) emitExtJump(op ExtOpCode, target int) int {
+	if target < 0 || uint64(target) > uint64(math.MaxUint32) {
+		panic("Bytecode exceeds 32-bit jump target limit")
+	}
+	c.bytecode = append(c.bytecode, byte(OpExtPrefix), byte(op))
+	c.lastCoercePos = -1
+	targetOffset := len(c.bytecode)
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], uint32(target))
+	c.bytecode = append(c.bytecode, buf[:]...)
+	return targetOffset
+}
+
+// usesWideExtJumpOperand reports whether an extended opcode carries a 32-bit jump target
+// immediately following the extended opcode byte.
+func usesWideExtJumpOperand(op ExtOpCode) bool {
+	return op == ExtOpOnErrorGotoLabel || op == ExtOpResumeLabel
+}
+
 func usesWideJumpOperand(op OpCode) bool {
 	switch op {
 	case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpGotoLabel:
@@ -2559,6 +2580,8 @@ func (c *Compiler) addConstant(v Value) int {
 	return len(c.constants) - 1
 }
 
+// registerLabel records a procedure-scoped label at the current bytecode offset and
+// patches any forward GoTo, On Error GoTo, or Resume label references targeting it.
 func (c *Compiler) registerLabel(name string) {
 	lower := strings.ToLower(name)
 	if _, exists := c.labelMap[lower]; exists {
@@ -2576,6 +2599,8 @@ func (c *Compiler) registerLabel(name string) {
 	}
 }
 
+// emitGoTo emits an unconditional jump to a procedure-local label, deferring patching
+// if the label is defined later in the same scope.
 func (c *Compiler) emitGoTo(name string) {
 	lower := strings.ToLower(name)
 	if pos, ok := c.labelMap[lower]; ok {
@@ -2583,6 +2608,30 @@ func (c *Compiler) emitGoTo(name string) {
 	} else {
 		// Forward reference
 		jumpPos := c.emitJump(OpJump)
+		c.forwardLabelPatches[lower] = append(c.forwardLabelPatches[lower], jumpPos)
+	}
+}
+
+// emitOnErrorGoToLabel emits ExtOpOnErrorGotoLabel targeting a procedure-local label,
+// registering a forward patch when the label has not been declared yet.
+func (c *Compiler) emitOnErrorGoToLabel(name string) {
+	lower := strings.ToLower(name)
+	if pos, ok := c.labelMap[lower]; ok {
+		c.emitExtJump(ExtOpOnErrorGotoLabel, pos)
+	} else {
+		jumpPos := c.emitExtJump(ExtOpOnErrorGotoLabel, 0)
+		c.forwardLabelPatches[lower] = append(c.forwardLabelPatches[lower], jumpPos)
+	}
+}
+
+// emitResumeLabel emits ExtOpResumeLabel targeting a procedure-local label,
+// registering a forward patch when the label has not been declared yet.
+func (c *Compiler) emitResumeLabel(name string) {
+	lower := strings.ToLower(name)
+	if pos, ok := c.labelMap[lower]; ok {
+		c.emitExtJump(ExtOpResumeLabel, pos)
+	} else {
+		jumpPos := c.emitExtJump(ExtOpResumeLabel, 0)
 		c.forwardLabelPatches[lower] = append(c.forwardLabelPatches[lower], jumpPos)
 	}
 }

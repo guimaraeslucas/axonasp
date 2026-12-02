@@ -391,6 +391,12 @@ func (vm *VM) resetForReuse() {
 	vm.suppressTerminate = false
 	vm.pendingTerminateObjIDs = nil
 	vm.onResumeNext = false
+	vm.onErrorGotoActive = false
+	vm.onErrorGotoTarget = -1
+	vm.onErrorInHandler = false
+	vm.onErrorWithDepth = 0
+	vm.onErrorResumeIP = -1
+	vm.stmtStartIP = -1
 	vm.executeGlobalResumeGuard = false
 	vm.stmtSP = -1
 	vm.skipToNextStmt = false

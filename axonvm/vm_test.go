@@ -112,6 +112,8 @@ func TestOpcodeOperandSizeTruncatedTailReturnsZero(t *testing.T) {
 		{name: "ext_op_event_register_one_byte_short", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpRegisterClassEvent), 0x00, 0x00, 0x00}, ip: 0},
 		{name: "ext_op_jump_one_byte_short", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpJumpGlobalIfFalse), 0x00, 0x00, 0x00, 0x00, 0x00}, ip: 0},
 		{name: "ext_op_constant4_short", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpConstant4), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, ip: 0},
+		{name: "ext_op_on_error_goto_label_short", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpOnErrorGotoLabel), 0x00, 0x00, 0x00}, ip: 0},
+		{name: "ext_op_resume_label_short", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpResumeLabel), 0x00, 0x00, 0x00}, ip: 0},
 	}
 
 	for _, tc := range tests {
@@ -146,6 +148,11 @@ func TestOpcodeOperandSizeWellFormedWidths(t *testing.T) {
 		{name: "ext_op_constant3", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpConstant3), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, want: 7},
 		{name: "ext_op_constant4", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpConstant4), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, want: 9},
 		{name: "ext_op_jump_local_if_false", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpJumpLocalIfFalse), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, want: 7},
+		{name: "ext_op_on_error_goto_label", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpOnErrorGotoLabel), 0x00, 0x00, 0x00, 0x00}, want: 5},
+		{name: "ext_op_on_error_goto_minus1", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpOnErrorGotoMinus1)}, want: 1},
+		{name: "ext_op_resume", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpResume)}, want: 1},
+		{name: "ext_op_resume_next", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpResumeNext)}, want: 1},
+		{name: "ext_op_resume_label", bytecode: []byte{byte(OpExtPrefix), byte(ExtOpResumeLabel), 0x00, 0x00, 0x00, 0x00}, want: 5},
 		{name: "primary_constant", bytecode: []byte{byte(OpConstant), 0x00, 0x01}, want: 2},
 		{name: "primary_jump", bytecode: []byte{byte(OpJump), 0x00, 0x00, 0x00, 0x00}, want: 4},
 		{name: "primary_call_member", bytecode: []byte{byte(OpCallMember), 0, 0, 0, 0, 0, 0, 0, 0}, want: 8},

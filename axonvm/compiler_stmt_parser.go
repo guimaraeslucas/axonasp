@@ -131,12 +131,30 @@ func (c *Compiler) parseStatement() {
 					panic(c.vbCompileError(vbscript.ExpectedNext, "Expected 'Next' after 'On Error Resume'"))
 				} else if c.matchKeywordOrIdentifier(vbscript.KeywordGoto, "goto") {
 					c.move()
-					if lit, ok := c.next.(*vbscript.DecIntegerLiteralToken); ok && lit.Value == 0 {
+					if lit, ok := c.next.(*vbscript.DecIntegerLiteralToken); ok {
 						c.move()
-						c.emit(OpOnErrorGoto0)
+						if lit.Value == 0 {
+							c.emit(OpOnErrorGoto0)
+						} else {
+							c.emitOnErrorGoToLabel(fmt.Sprintf("%d", lit.Value))
+						}
 						return
 					}
-					panic(c.vbCompileError(vbscript.SyntaxError, "Expected '0' after 'On Error GoTo'"))
+					if c.matchPunctuation(vbscript.PunctMinus) {
+						c.move()
+						if lit, ok := c.next.(*vbscript.DecIntegerLiteralToken); ok && lit.Value == 1 {
+							c.move()
+							c.emitExt(ExtOpOnErrorGotoMinus1)
+							return
+						}
+						panic(c.vbCompileError(vbscript.SyntaxError, "Expected '0', '-1', or label after 'On Error GoTo'"))
+					}
+					if c.isIdentifierLikeToken(c.next) {
+						name := c.expectIdentifier()
+						c.emitOnErrorGoToLabel(name)
+						return
+					}
+					panic(c.vbCompileError(vbscript.SyntaxError, "Expected '0' or label after 'On Error GoTo'"))
 				}
 				panic(c.vbCompileError(vbscript.SyntaxError, "Expected 'Resume Next' or 'GoTo 0' after 'On Error'"))
 			}
@@ -178,6 +196,29 @@ func (c *Compiler) parseStatement() {
 				name = c.expectIdentifier()
 			}
 			c.emitGoTo(name)
+			return
+		case vbscript.KeywordResume:
+			c.move()
+			if c.checkKeyword(vbscript.KeywordNext) || c.matchKeywordOrIdentifier(vbscript.KeywordNext, "next") {
+				c.move()
+				c.emitExt(ExtOpResumeNext)
+				return
+			}
+			if lit, ok := c.next.(*vbscript.DecIntegerLiteralToken); ok {
+				c.move()
+				if lit.Value == 0 {
+					c.emitExt(ExtOpResume)
+				} else {
+					c.emitResumeLabel(fmt.Sprintf("%d", lit.Value))
+				}
+				return
+			}
+			if c.isIdentifierLikeToken(c.next) {
+				name := c.expectIdentifier()
+				c.emitResumeLabel(name)
+				return
+			}
+			c.emitExt(ExtOpResume)
 			return
 		case vbscript.KeywordSub:
 			c.parseSubFunction(false)
