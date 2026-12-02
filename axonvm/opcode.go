@@ -618,6 +618,26 @@ const (
 	// subtype (VTInteger, VTDouble, or VTDate) for VBScript For...Next bounds.
 	// [OpExtPrefix, ExtOpCoerceToNumeric] (0 operand bytes beyond ext opcode)
 	ExtOpCoerceToNumeric
+
+	// ExtOpOnErrorGotoLabel enables VB6-style error trapping to a procedure-local label.
+	// [OpExtPrefix, ExtOpOnErrorGotoLabel, Target3, Target2, Target1, Target0] (4 operand bytes beyond ext opcode)
+	ExtOpOnErrorGotoLabel
+
+	// ExtOpOnErrorGotoMinus1 clears the active error and exits the current error handler state.
+	// [OpExtPrefix, ExtOpOnErrorGotoMinus1] (0 operand bytes beyond ext opcode)
+	ExtOpOnErrorGotoMinus1
+
+	// ExtOpResume re-executes the statement that triggered the active trapped error.
+	// [OpExtPrefix, ExtOpResume] (0 operand bytes beyond ext opcode)
+	ExtOpResume
+
+	// ExtOpResumeNext resumes execution at the statement immediately following the faulting statement.
+	// [OpExtPrefix, ExtOpResumeNext] (0 operand bytes beyond ext opcode)
+	ExtOpResumeNext
+
+	// ExtOpResumeLabel clears the active error and jumps to a procedure-local recovery label.
+	// [OpExtPrefix, ExtOpResumeLabel, Target3, Target2, Target1, Target0] (4 operand bytes beyond ext opcode)
+	ExtOpResumeLabel
 )
 
 func (op OpCode) String() string {
@@ -1185,6 +1205,16 @@ func (op ExtOpCode) String() string {
 		return "ExtOpJSWrite"
 	case ExtOpCoerceToNumeric:
 		return "ExtOpCoerceToNumeric"
+	case ExtOpOnErrorGotoLabel:
+		return "ExtOpOnErrorGotoLabel"
+	case ExtOpOnErrorGotoMinus1:
+		return "ExtOpOnErrorGotoMinus1"
+	case ExtOpResume:
+		return "ExtOpResume"
+	case ExtOpResumeNext:
+		return "ExtOpResumeNext"
+	case ExtOpResumeLabel:
+		return "ExtOpResumeLabel"
 	default:
 		return "ExtOpUnknown"
 	}

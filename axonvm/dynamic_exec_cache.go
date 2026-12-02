@@ -102,6 +102,7 @@ func (vm *VM) applyCompilerSnapshot(compiled *dynamicCachedProgram) {
 	maps.Copy(vm.declaredGlobals, compiled.compilerDeclared)
 	clear(vm.constGlobals)
 	maps.Copy(vm.constGlobals, compiled.compilerConst)
+	vm.rebuildGlobalSlotDeclared()
 	vm.sourceName = compiled.sourceName
 }
 
@@ -118,10 +119,15 @@ func (vm *VM) activeDynamicClassName() string {
 }
 
 // buildDynamicExecCacheKey hashes execute source and compatibility scope metadata.
-func buildDynamicExecCacheKey(kind dynamicExecKind, source string, optionCompare int, globalNamesHash uint64, localScopeHash uint64, classVersion uint64, activeClassName string) uint64 {
+func buildDynamicExecCacheKey(kind dynamicExecKind, source string, optionCompare int, optionExplicit bool, globalNamesHash uint64, localScopeHash uint64, classVersion uint64, activeClassName string) uint64 {
 	hash := uint64(fnvOffset64)
 	hash = hashByteFNV1a(hash, byte(kind))
 	hash = hashInt64FNV1a(hash, int64(optionCompare))
+	if optionExplicit {
+		hash = hashByteFNV1a(hash, 1)
+	} else {
+		hash = hashByteFNV1a(hash, 0)
+	}
 	hash = hashInt64FNV1a(hash, int64(globalNamesHash))
 	hash = hashInt64FNV1a(hash, int64(localScopeHash))
 	hash = hashInt64FNV1a(hash, int64(classVersion))
@@ -137,6 +143,7 @@ func (vm *VM) getOrCompileDynamicProgram(source string, localSub Value, kind dyn
 	}
 
 	optionCompare := vm.optionCompare
+	optionExplicit := vm.optionExplicit
 	globalScopeHash := vm.globalNamesHash
 	localScopeHash := uint64(0)
 	activeClassName := ""
@@ -145,7 +152,7 @@ func (vm *VM) getOrCompileDynamicProgram(source string, localSub Value, kind dyn
 		activeClassName = vm.activeDynamicClassName()
 	}
 	classVersion := vm.runtimeClassVersion
-	key := buildDynamicExecCacheKey(kind, source, optionCompare, globalScopeHash, localScopeHash, classVersion, activeClassName)
+	key := buildDynamicExecCacheKey(kind, source, optionCompare, optionExplicit, globalScopeHash, localScopeHash, classVersion, activeClassName)
 	cache := getDynamicExecProgramCache()
 	if !vm.IsInteractiveMode() && cache != nil {
 		if cached, ok := cache.Get(key); ok && cached != nil {
@@ -153,6 +160,7 @@ func (vm *VM) getOrCompileDynamicProgram(source string, localSub Value, kind dyn
 				cached.kind == kind &&
 				cached.source == source &&
 				cached.optionCompare == optionCompare &&
+				cached.optionExplicit == optionExplicit &&
 				cached.globalNamesHash == globalScopeHash &&
 				cached.localScopeHash == localScopeHash &&
 				cached.classVersion == classVersion &&

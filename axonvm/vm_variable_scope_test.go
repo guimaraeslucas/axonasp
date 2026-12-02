@@ -2,8 +2,12 @@ package axonvm
 
 import (
 	"bytes"
+	"errors"
+	"strconv"
 	"strings"
 	"testing"
+
+	"g3pix.com.br/axonasp/v2/vbscript"
 )
 
 // TestImplicitPageScopeVariableResolution verifies that implicitly created page-scope variables
@@ -188,8 +192,8 @@ Response.Write "result: " & ReadLateAssigned() & vbCrLf
 	}
 }
 
-// TestOptionExplicitRejectsImplicitPageScopeVariable verifies that Option Explicit continues
-// to enforce variable declaration and rejects implicitly created page-scope variables.
+// TestOptionExplicitRejectsImplicitPageScopeVariable verifies that Option Explicit enforces
+// variable declaration at runtime with ERR 500 (VariableNotDefined) and supports On Error Resume Next.
 func TestOptionExplicitRejectsImplicitPageScopeVariable(t *testing.T) {
 	source := `<%
 Option Explicit
@@ -197,11 +201,49 @@ A = "page-set"
 %>`
 
 	compiler := NewASPCompiler(source)
-	err := compiler.Compile()
-	if err == nil {
-		t.Fatalf("expected compile error under Option Explicit for undeclared variable 'A', got nil")
+	if err := compiler.Compile(); err != nil {
+		t.Fatalf("expected Option Explicit undefined variable to defer to runtime, got compile error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "Variable not defined") {
-		t.Errorf("expected 'Variable not defined' error, got: %v", err)
+
+	vm := NewVMFromCompiler(compiler)
+	host := NewMockHost()
+	var output bytes.Buffer
+	host.SetOutput(&output)
+	vm.SetHost(host)
+
+	err := vm.Run()
+	if err == nil {
+		t.Fatalf("expected runtime error under Option Explicit for undeclared variable 'A', got nil")
+	}
+	var vme *VMError
+	if !errors.As(err, &vme) {
+		t.Fatalf("expected *VMError, got %T (%v)", err, err)
+	}
+	if vme.Code != vbscript.VariableNotDefined {
+		t.Errorf("expected code %d (VariableNotDefined), got %d (%v)", vbscript.VariableNotDefined, vme.Code, err)
+	}
+
+	trappedSource := `<%
+Option Explicit
+On Error Resume Next
+A = "page-set"
+Response.Write Err.Number
+%>`
+	trappedCompiler := NewASPCompiler(trappedSource)
+	if err := trappedCompiler.Compile(); err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	trappedVM := NewVMFromCompiler(trappedCompiler)
+	trappedHost := NewMockHost()
+	var trappedOutput bytes.Buffer
+	trappedHost.SetOutput(&trappedOutput)
+	trappedVM.SetHost(trappedHost)
+	if err := trappedVM.Run(); err != nil {
+		t.Fatalf("vm run failed under On Error Resume Next: %v", err)
+	}
+	trappedHost.Response().Flush()
+	expectedErrNumber := strconv.Itoa(vbscript.HRESULTFromVBScriptCode(vbscript.VariableNotDefined))
+	if got := trappedOutput.String(); got != expectedErrNumber {
+		t.Errorf("expected Err.Number %s, got %q", expectedErrNumber, got)
 	}
 }

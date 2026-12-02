@@ -1517,7 +1517,20 @@ func (c *Compiler) declareConst(name string) {
 	c.constGlobals[lower] = true
 }
 
-// resolveVar looks up a variable and performs Option Explicit validation.
+// isGlobalSlotCompileTimeDeclared reports whether global slot idx is declared at
+// compile time (intrinsics, builtins, predefined constants, Dim/Const/Sub/Function).
+func (c *Compiler) isGlobalSlotCompileTimeDeclared(idx int) bool {
+	if c == nil || c.Globals == nil || idx < 0 || idx >= len(c.Globals.names) {
+		return false
+	}
+	if idx < c.userGlobalsStart {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(c.Globals.names[idx]))
+	return c.declaredGlobals[lower] || c.constGlobals[lower]
+}
+
+// resolveVar looks up a variable and defers Option Explicit undefined checks to runtime.
 func (c *Compiler) resolveVar(name string) (OpCode, int) {
 	lower := strings.ToLower(name)
 
@@ -1555,29 +1568,23 @@ func (c *Compiler) resolveVar(name string) (OpCode, int) {
 			// Class member bodies are exempt from Option Explicit: the name becomes
 			// an implicit procedure-local variable, matching Microsoft VBScript.
 			if c.optionExplicit && !c.insideClassMethod {
-				panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
+				return OpGetGlobal, idx
 			}
 			lidx := c.locals.Add(name)
 			return OpGetLocal, lidx
-		}
-		// Even if not explicitly Dim'ed, if it was used once it exists in SymbolTable.
-		// We only error if Option Explicit is on and it wasn't Dim'ed.
-		// NOTE: Slots below userGlobalsStart are read-only intrinsics/constants and don't need Dim.
-		// Implicit globals (created by ExecuteGlobal at runtime) are also allowed.
-		if c.optionExplicit && idx >= c.userGlobalsStart && !c.declaredGlobals[lower] && !c.implicitGlobals[lower] {
-			panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
 		}
 		return OpGetGlobal, idx
 	}
 
 	// 3. Implicit Declaration check
 	if c.optionExplicit {
-		// Allow implicit global reads for variables that may be created
-		// at runtime via ExecuteGlobal. Classic ASP compatibility: the
-		// ExecuteGlobal statement can inject global variables/functions
-		// that the caller's compiler cannot see at compile time.
+		if c.isLocal && c.insideClassMethod && !c.globalProcedureNames[lower] {
+			lidx := c.locals.Add(name)
+			return OpGetLocal, lidx
+		}
+		// Allocate a global slot without marking implicitGlobals or declaredGlobals so
+		// the VM enforces Option Explicit at runtime (trappable ERR 500).
 		idx := c.Globals.Add(name)
-		c.implicitGlobals[lower] = true
 		return OpGetGlobal, idx
 	}
 
@@ -1696,24 +1703,22 @@ func (c *Compiler) resolveSetVar(name string) (OpCode, int) {
 		// undeclared name creates an implicit procedure-local variable, matching
 		// Microsoft VBScript behavior inside Class methods and property procedures.
 		if c.optionExplicit && !c.insideClassMethod {
-			panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
+			idx := c.Globals.Add(name)
+			return OpSetGlobal, idx
 		}
 		idx := c.locals.Add(name)
 		return OpSetLocal, idx
 	}
 
-	if c.optionExplicit && !c.declaredGlobals[lower] && !c.implicitGlobals[lower] {
-		// Allow assignment to implicit globals that may have been created
-		// at runtime via ExecuteGlobal. Classic ASP compatibility.
-		panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
-	}
-
 	idx := c.Globals.Add(name)
-	c.implicitGlobals[lower] = true
+	if !c.optionExplicit {
+		c.implicitGlobals[lower] = true
+	}
 	return OpSetGlobal, idx
 }
 
-// resolveEraseVar resolves one declared variable slot for an Erase statement.
+// resolveEraseVar resolves one variable slot for an Erase statement, deferring
+// Option Explicit undefined checks to runtime.
 func (c *Compiler) resolveEraseVar(name string) (OpCode, int) {
 	if c.isLocal {
 		if idx, exists := c.locals.Get(name); exists {
@@ -1726,10 +1731,15 @@ func (c *Compiler) resolveEraseVar(name string) (OpCode, int) {
 			return OpEraseClassMember, memberIdx
 		}
 	}
-	if idx, exists := c.Globals.Get(name); exists {
-		return OpEraseGlobal, idx
+	if c.isLocal && (!c.optionExplicit || c.insideClassMethod) {
+		idx := c.locals.Add(name)
+		return OpEraseLocal, idx
 	}
-	panic(c.vbCompileError(vbscript.VariableNotDefined, fmt.Sprintf("Variable not defined: '%s'", name)))
+	idx := c.Globals.Add(name)
+	if !c.optionExplicit {
+		c.implicitGlobals[strings.ToLower(name)] = true
+	}
+	return OpEraseGlobal, idx
 }
 
 // resolveConstInitVar resolves the target slot used only for Const declaration initialization.
@@ -2515,6 +2525,27 @@ func (c *Compiler) emitExt(op ExtOpCode, operands ...int) int {
 	return pos
 }
 
+// emitExtJump emits one extended opcode carrying a single 32-bit absolute bytecode target
+// and returns the byte offset of that target operand for forward-jump patching.
+func (c *Compiler) emitExtJump(op ExtOpCode, target int) int {
+	if target < 0 || uint64(target) > uint64(math.MaxUint32) {
+		panic("Bytecode exceeds 32-bit jump target limit")
+	}
+	c.bytecode = append(c.bytecode, byte(OpExtPrefix), byte(op))
+	c.lastCoercePos = -1
+	targetOffset := len(c.bytecode)
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], uint32(target))
+	c.bytecode = append(c.bytecode, buf[:]...)
+	return targetOffset
+}
+
+// usesWideExtJumpOperand reports whether an extended opcode carries a 32-bit jump target
+// immediately following the extended opcode byte.
+func usesWideExtJumpOperand(op ExtOpCode) bool {
+	return op == ExtOpOnErrorGotoLabel || op == ExtOpResumeLabel
+}
+
 func usesWideJumpOperand(op OpCode) bool {
 	switch op {
 	case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpGotoLabel:
@@ -2549,6 +2580,8 @@ func (c *Compiler) addConstant(v Value) int {
 	return len(c.constants) - 1
 }
 
+// registerLabel records a procedure-scoped label at the current bytecode offset and
+// patches any forward GoTo, On Error GoTo, or Resume label references targeting it.
 func (c *Compiler) registerLabel(name string) {
 	lower := strings.ToLower(name)
 	if _, exists := c.labelMap[lower]; exists {
@@ -2566,6 +2599,8 @@ func (c *Compiler) registerLabel(name string) {
 	}
 }
 
+// emitGoTo emits an unconditional jump to a procedure-local label, deferring patching
+// if the label is defined later in the same scope.
 func (c *Compiler) emitGoTo(name string) {
 	lower := strings.ToLower(name)
 	if pos, ok := c.labelMap[lower]; ok {
@@ -2573,6 +2608,30 @@ func (c *Compiler) emitGoTo(name string) {
 	} else {
 		// Forward reference
 		jumpPos := c.emitJump(OpJump)
+		c.forwardLabelPatches[lower] = append(c.forwardLabelPatches[lower], jumpPos)
+	}
+}
+
+// emitOnErrorGoToLabel emits ExtOpOnErrorGotoLabel targeting a procedure-local label,
+// registering a forward patch when the label has not been declared yet.
+func (c *Compiler) emitOnErrorGoToLabel(name string) {
+	lower := strings.ToLower(name)
+	if pos, ok := c.labelMap[lower]; ok {
+		c.emitExtJump(ExtOpOnErrorGotoLabel, pos)
+	} else {
+		jumpPos := c.emitExtJump(ExtOpOnErrorGotoLabel, 0)
+		c.forwardLabelPatches[lower] = append(c.forwardLabelPatches[lower], jumpPos)
+	}
+}
+
+// emitResumeLabel emits ExtOpResumeLabel targeting a procedure-local label,
+// registering a forward patch when the label has not been declared yet.
+func (c *Compiler) emitResumeLabel(name string) {
+	lower := strings.ToLower(name)
+	if pos, ok := c.labelMap[lower]; ok {
+		c.emitExtJump(ExtOpResumeLabel, pos)
+	} else {
+		jumpPos := c.emitExtJump(ExtOpResumeLabel, 0)
 		c.forwardLabelPatches[lower] = append(c.forwardLabelPatches[lower], jumpPos)
 	}
 }

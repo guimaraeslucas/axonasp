@@ -231,17 +231,23 @@ type byRefWriteback struct {
 
 // CallFrame stores caller state for user-defined Sub/Function invocations.
 type CallFrame struct {
-	callee              Value
-	returnIP            int
-	oldFP               int
-	oldSP               int
-	boundObj            int64
-	discard             bool
-	byRefs              []byRefWriteback // ByRef parameter write-backs, nil if none
-	savedOnResumeNext   bool             // On Error Resume Next state before entering this call frame; restored on OpRet.
-	savedSkipToNextStmt bool             // Per-statement Resume Next skip state before entering this call frame; restored on OpRet.
-	savedStmtSP         int              // Statement-start SP before entering this call frame; restored on OpRet.
-	terminateObjID      int64            // Object ID being terminated if this frame is a Class_Terminate call, 0 otherwise.
+	callee                 Value
+	returnIP               int
+	oldFP                  int
+	oldSP                  int
+	boundObj               int64
+	discard                bool
+	byRefs                 []byRefWriteback // ByRef parameter write-backs, nil if none
+	savedOnResumeNext      bool             // On Error Resume Next state before entering this call frame; restored on OpRet.
+	savedSkipToNextStmt    bool             // Per-statement Resume Next skip state before entering this call frame; restored on OpRet.
+	savedStmtSP            int              // Statement-start SP before entering this call frame; restored on OpRet.
+	savedOnErrorGotoActive bool             // On Error GoTo <label> active flag before entering this call frame; restored on OpRet.
+	savedOnErrorGotoTarget int              // On Error GoTo <label> bytecode target before entering this call frame; restored on OpRet.
+	savedOnErrorInHandler  bool             // Active error-handler state before entering this call frame; restored on OpRet.
+	savedOnErrorWithDepth  int              // With-stack depth when On Error GoTo <label> was armed; restored on OpRet.
+	savedOnErrorResumeIP   int              // Faulting statement start IP for Resume; restored on OpRet.
+	savedStmtStartIP       int              // Caller statement start IP; restored on OpRet.
+	terminateObjID         int64            // Object ID being terminated if this frame is a Class_Terminate call, 0 otherwise.
 }
 
 // RuntimeClassMethodDef stores one compiled class method runtime entry.
@@ -547,6 +553,15 @@ type VM struct {
 	consoleTimerItems map[string]time.Time
 
 	onResumeNext bool
+	// onErrorGotoActive tracks whether a VB6-style On Error GoTo <label> handler is armed
+	// in the active procedure/global scope. Kept separate from onErrorGotoTarget so offset 0
+	// is never ambiguous with an uninitialized handler.
+	onErrorGotoActive bool
+	onErrorGotoTarget int
+	onErrorInHandler  bool
+	onErrorWithDepth  int
+	onErrorResumeIP   int
+	stmtStartIP       int
 	// executeGlobalResumeGuard preserves caller Resume Next semantics for top-level
 	// dynamic ExecuteGlobal code, even if nested calls toggle On Error state.
 	executeGlobalResumeGuard bool
@@ -581,6 +596,8 @@ type VM struct {
 	scriptLCID           int                  // Per-execution LCID set by SetLocale when Session is disabled
 	globalNames          []string             // Global symbol names aligned with Globals slot order.
 	globalNamesHash      uint64               // Fingerprint of globalNames for fast dynamic-cache scope validation.
+	userGlobalsStart     int                  // Index of the first user-defined global slot (slots below are intrinsics/builtins/constants).
+	globalSlotDeclared   []bool               // Per-slot declaration bitset for O(1) runtime Option Explicit checks.
 	globalZeroArgFuncs   map[string]bool      // Known zero-arg global Functions for dynamic autocall compatibility.
 	globalZeroArgSubs    map[string]bool      // Known zero-arg global Subs for bare-call compilation.
 	runtimeClassVersion  uint64               // Monotonic version for runtime class metadata invalidation.
@@ -601,16 +618,18 @@ type VM struct {
 	// for Optional parameter default values. -1 means no default for that parameter.
 	funcParamDefaults map[int][]int
 
-	baseBytecode         []byte
-	baseConstants        []Value
-	baseGlobals          []Value
-	baseGlobalTypes      []ValueType
-	baseOptionCompare    int
-	baseOptionExplicit   bool
-	baseGlobalNames      []string
-	baseGlobalNamesLower []string
-	baseGlobalNamesHash  uint64
-	baseEngineMode       EngineMode
+	baseBytecode           []byte
+	baseConstants          []Value
+	baseGlobals            []Value
+	baseGlobalTypes        []ValueType
+	baseOptionCompare      int
+	baseOptionExplicit     bool
+	baseGlobalNames        []string
+	baseGlobalNamesLower   []string
+	baseGlobalNamesHash    uint64
+	baseUserGlobalsStart   int
+	baseGlobalSlotDeclared []bool
+	baseEngineMode         EngineMode
 
 	baseGlobalZeroArgFuncs  map[string]bool
 	baseGlobalZeroArgSubs   map[string]bool
@@ -694,6 +713,9 @@ func NewVM(bytecode []byte, constants []Value, globalCount int) *VM {
 		stack:                          make([]Value, StackSize),
 		sp:                             -1,
 		stmtSP:                         -1,
+		onErrorGotoTarget:              -1,
+		onErrorResumeIP:                -1,
+		stmtStartIP:                    -1,
 		ip:                             0,
 		fp:                             0,
 		optionCompare:                  0,
@@ -911,6 +933,8 @@ func NewVM(bytecode []byte, constants []Value, globalCount int) *VM {
 			vm.Globals[constStart+i] = kv.Val
 		}
 	}
+	vm.userGlobalsStart = min(constStart+len(VBSConstants), globalCount)
+	vm.rebuildGlobalSlotDeclared()
 
 	vm.captureBaseProgramState()
 	vm.rebuildGlobalNameIndex()
@@ -933,6 +957,7 @@ func NewVMFromCompiler(compiler *Compiler) *VM {
 	vm := NewVM(compiler.Bytecode(), compiler.Constants(), compiler.GlobalsCount())
 	vm.optionCompare = compiler.optionCompare
 	vm.optionExplicit = compiler.optionExplicit
+	vm.userGlobalsStart = compiler.userGlobalsStart
 	vm.sourceName = compiler.sourceName
 	vm.sourceMap = compiler.sourceMap.Clone()
 	vm.globalNames = append(vm.globalNames[:0], compiler.Globals.names...)
@@ -950,6 +975,7 @@ func NewVMFromCompiler(compiler *Compiler) *VM {
 	maps.Copy(vm.globalZeroArgSubs, compiler.globalZeroArgSubs)
 	maps.Copy(vm.declaredGlobals, compiler.declaredGlobals)
 	maps.Copy(vm.constGlobals, compiler.constGlobals)
+	vm.rebuildGlobalSlotDeclared()
 	// Apply VB6 As Type declarations for global variables.
 	vm.applyGlobalVarTypes(compiler.GlobalVarTypes(), compiler.GlobalRecordTypes())
 	// Apply VB6 As Type declarations for local variables (function-scoped).
@@ -982,6 +1008,7 @@ func (vm *VM) newExecuteGlobalCompiler(code string) *Compiler {
 	compiler := NewCompiler(code)
 	compiler.optionCompare = vm.optionCompare
 	compiler.optionExplicit = vm.optionExplicit
+	compiler.userGlobalsStart = max(compiler.userGlobalsStart, vm.userGlobalsStart)
 	compiler.SetSourceName(vm.sourceName)
 	for _, name := range vm.globalNames {
 		if strings.TrimSpace(name) == "" {
@@ -1025,6 +1052,7 @@ func (vm *VM) newExecuteLocalCompiler(code string, localSub Value, isEval bool) 
 
 	compiler.optionCompare = vm.optionCompare
 	compiler.optionExplicit = vm.optionExplicit
+	compiler.userGlobalsStart = max(compiler.userGlobalsStart, vm.userGlobalsStart)
 	compiler.SetSourceName(vm.sourceName)
 
 	for _, name := range vm.globalNames {
@@ -1220,7 +1248,10 @@ func opcodeOperandSize(op OpCode, bytecode []byte, ip int) int {
 			size = 9
 		case ExtOpFilePrint, ExtOpFileWrite:
 			size = 3
-		case ExtOpFileOpen, ExtOpFileClose, ExtOpFileLineInput, ExtOpFilePut, ExtOpFileGet, ExtOpFileFreeFile, ExtOpAxonASP, ExtOpJSReThrow, ExtOpCloneRecord, ExtOpShiftLeft, ExtOpShiftRight, ExtOpJSWrite, ExtOpCoerceToNumeric:
+		case ExtOpOnErrorGotoLabel, ExtOpResumeLabel:
+			size = 5
+		case ExtOpFileOpen, ExtOpFileClose, ExtOpFileLineInput, ExtOpFilePut, ExtOpFileGet, ExtOpFileFreeFile, ExtOpAxonASP, ExtOpJSReThrow, ExtOpCloneRecord, ExtOpShiftLeft, ExtOpShiftRight, ExtOpJSWrite, ExtOpCoerceToNumeric,
+			ExtOpOnErrorGotoMinus1, ExtOpResume, ExtOpResumeNext:
 			size = 1
 		case ExtOpJSMathSin, ExtOpJSMathCos, ExtOpJSMathTan, ExtOpJSMathAbs, ExtOpJSMathFloor, ExtOpJSMathCeil, ExtOpJSMathRound, ExtOpJSMathSqrt, ExtOpJSMathMin, ExtOpJSMathMax, ExtOpJSMathPow:
 			size = 1
@@ -1301,8 +1332,13 @@ func remapExecuteGlobalBytecode(bytecode []byte, constBase int, bytecodeBase int
 				ip += 2
 			case ExtOpAxonASP, ExtOpJSMathSin, ExtOpJSMathCos, ExtOpJSMathTan, ExtOpJSMathAbs, ExtOpJSMathFloor, ExtOpJSMathCeil, ExtOpJSMathRound, ExtOpJSMathSqrt, ExtOpJSMathMin, ExtOpJSMathMax, ExtOpJSMathPow,
 				ExtOpFileOpen, ExtOpFileClose, ExtOpFileLineInput, ExtOpFilePut, ExtOpFileGet, ExtOpFileFreeFile,
-				ExtOpJSReThrow, ExtOpCloneRecord, ExtOpShiftLeft, ExtOpShiftRight, ExtOpJSWrite, ExtOpCoerceToNumeric:
+				ExtOpJSReThrow, ExtOpCloneRecord, ExtOpShiftLeft, ExtOpShiftRight, ExtOpJSWrite, ExtOpCoerceToNumeric,
+				ExtOpOnErrorGotoMinus1, ExtOpResume, ExtOpResumeNext:
 				// No operands to remap or skip
+			case ExtOpOnErrorGotoLabel, ExtOpResumeLabel:
+				target := int(binary.BigEndian.Uint32(bytecode[ip:])) + bytecodeBase
+				binary.BigEndian.PutUint32(bytecode[ip:], uint32(target))
+				ip += 4
 			case ExtOpFilePrint, ExtOpFileWrite:
 				ip += 2
 			case ExtOpJumpLocalIfFalse, ExtOpJumpGlobalIfFalse:
@@ -1610,6 +1646,12 @@ func (vm *VM) cloneForExecuteGlobal(startIP int) *VM {
 	child.suppressTerminate = true
 	child.pendingTerminateObjIDs = nil
 	child.onResumeNext = vm.onResumeNext
+	child.onErrorGotoActive = false
+	child.onErrorGotoTarget = -1
+	child.onErrorInHandler = false
+	child.onErrorWithDepth = len(child.withStack)
+	child.onErrorResumeIP = -1
+	child.stmtStartIP = -1
 	child.executeGlobalResumeGuard = vm.onResumeNext
 	child.stmtSP = -1
 	child.skipToNextStmt = false
@@ -1656,6 +1698,12 @@ func (vm *VM) cloneForExecuteLocal(startIP int) *VM {
 	child.suppressTerminate = true
 	child.pendingTerminateObjIDs = nil
 	child.onResumeNext = vm.onResumeNext
+	child.onErrorGotoActive = false
+	child.onErrorGotoTarget = -1
+	child.onErrorInHandler = false
+	child.onErrorWithDepth = len(child.withStack)
+	child.onErrorResumeIP = -1
+	child.stmtStartIP = -1
 	child.skipToNextStmt = false
 	child.jsEnvItems = make(map[int64]*jsEnvFrame, len(vm.jsEnvItems))
 	for id, env := range vm.jsEnvItems {
@@ -1751,6 +1799,12 @@ func (vm *VM) cloneForExecuteLocalSharedRuntime(startIP int) *VM {
 	child.suppressTerminate = true
 	child.pendingTerminateObjIDs = nil
 	child.onResumeNext = vm.onResumeNext
+	child.onErrorGotoActive = false
+	child.onErrorGotoTarget = -1
+	child.onErrorInHandler = false
+	child.onErrorWithDepth = len(child.withStack)
+	child.onErrorResumeIP = -1
+	child.stmtStartIP = -1
 	child.skipToNextStmt = false
 	child.jsTryStack = make([]int, 0, 8)
 	child.jsErrStack = make([]Value, 0, 4)
@@ -1782,6 +1836,7 @@ func (vm *VM) syncExecuteGlobalState(child *VM) {
 	vm.optionCompare = child.optionCompare
 	vm.optionExplicit = child.optionExplicit
 	vm.transactionState = child.transactionState
+	vm.rebuildGlobalSlotDeclared()
 
 	// Sync item maps and other mutable state that might have been updated in the child.
 	vm.runtimeClasses = child.runtimeClasses
@@ -2155,7 +2210,11 @@ aspExecLoop:
 				// Fall through to the main switch handler below.
 			case OpJump:
 				target := int(binary.BigEndian.Uint32(vm.bytecode[vm.ip:]))
-				vm.ip = target
+				if target > vm.ip {
+					vm.ip = target
+				} else {
+					vm.ip += 4
+				}
 				continue
 			case OpForNextFastInt, OpForNextFastGlobalInt:
 				vm.sp = vm.stmtSP
@@ -2192,6 +2251,11 @@ aspExecLoop:
 		case OpGetGlobal:
 			idx := binary.BigEndian.Uint16(vm.bytecode[vm.ip:])
 			vm.ip += 2
+			if !vm.isGlobalSlotDeclared(int(idx)) {
+				vm.raiseUndefinedGlobal(int(idx))
+				vm.push(Value{Type: VTEmpty})
+				continue
+			}
 			val := vm.Globals[idx]
 			if val.Type == VTEmpty && int(idx) < len(vm.globalNames) && strings.HasPrefix(vm.globalNames[idx], "__static_") {
 				val.Interface = "static"
@@ -2207,6 +2271,10 @@ aspExecLoop:
 			idx := binary.BigEndian.Uint16(vm.bytecode[vm.ip:])
 			vm.ip += 2
 			newVal := vm.pop()
+			if !vm.isGlobalSlotDeclared(int(idx)) {
+				vm.raiseUndefinedGlobal(int(idx))
+				continue
+			}
 			// Type enforcement for VB6 As Type declarations.
 			if int(idx) < len(vm.globalTypes) && vm.globalTypes[idx] != VTEmpty {
 				coerced, err := vm.coerceToDeclaredType(newVal, vm.globalTypes[idx])
@@ -2247,6 +2315,10 @@ aspExecLoop:
 		case OpEraseGlobal:
 			idx := binary.BigEndian.Uint16(vm.bytecode[vm.ip:])
 			vm.ip += 2
+			if !vm.isGlobalSlotDeclared(int(idx)) {
+				vm.raiseUndefinedGlobal(int(idx))
+				continue
+			}
 			vm.Globals[idx] = vm.eraseValue(vm.Globals[idx])
 
 		case OpGetClassMember:
@@ -2317,6 +2389,10 @@ aspExecLoop:
 			vm.ip += 2
 			newVal := vm.pop()
 			if vm.skipToNextStmt {
+				continue
+			}
+			if !vm.isGlobalSlotDeclared(int(idx)) {
+				vm.raiseUndefinedGlobal(int(idx))
 				continue
 			}
 			// Type enforcement for VB6 As Type declarations.
@@ -2516,6 +2592,10 @@ aspExecLoop:
 			newVal := vm.pop()
 
 			if destOp == OpSetGlobal {
+				if !vm.isGlobalSlotDeclared(int(destIdx)) {
+					vm.raiseUndefinedGlobal(int(destIdx))
+					continue
+				}
 				if int(destIdx) < len(vm.globalTypes) && vm.globalTypes[destIdx] != VTEmpty {
 					coerced, err := vm.coerceToDeclaredType(newVal, vm.globalTypes[destIdx])
 					if err != nil {
@@ -4164,6 +4244,58 @@ aspExecLoop:
 				}
 				vm.stack[vm.sp] = coerced
 
+			case ExtOpOnErrorGotoLabel:
+				target := int(binary.BigEndian.Uint32(vm.bytecode[vm.ip:]))
+				vm.ip += 4
+				vm.onResumeNext = false
+				vm.onErrorGotoActive = true
+				vm.onErrorGotoTarget = target
+				vm.onErrorInHandler = false
+				vm.onErrorWithDepth = len(vm.withStack)
+
+			case ExtOpOnErrorGotoMinus1:
+				vm.onErrorInHandler = false
+				vm.errClear()
+
+			case ExtOpResume:
+				if !vm.onErrorInHandler || vm.onErrorResumeIP < 0 || vm.onErrorResumeIP >= len(vm.bytecode) {
+					vm.raise(vbscript.ResumeWithoutError, "Resume without error")
+					continue
+				}
+				vm.errClear()
+				vm.onErrorInHandler = false
+				vm.skipToNextStmt = false
+				vm.ip = vm.onErrorResumeIP
+
+			case ExtOpResumeNext:
+				if !vm.onErrorInHandler || vm.onErrorResumeIP < 0 || vm.onErrorResumeIP >= len(vm.bytecode) {
+					vm.raise(vbscript.ResumeWithoutError, "Resume without error")
+					continue
+				}
+				vm.errClear()
+				vm.onErrorInHandler = false
+				resumeIP := vm.onErrorResumeIP
+				if OpCode(vm.bytecode[resumeIP]) == OpLine {
+					step := 1 + opcodeOperandSize(OpLine, vm.bytecode, resumeIP)
+					if resumeIP+step <= len(vm.bytecode) {
+						resumeIP += step
+					}
+				}
+				vm.ip = resumeIP
+				vm.skipToNextStmt = true
+
+			case ExtOpResumeLabel:
+				target := int(binary.BigEndian.Uint32(vm.bytecode[vm.ip:]))
+				vm.ip += 4
+				if !vm.onErrorInHandler {
+					vm.raise(vbscript.ResumeWithoutError, "Resume without error")
+					continue
+				}
+				vm.errClear()
+				vm.onErrorInHandler = false
+				vm.skipToNextStmt = false
+				vm.ip = target
+
 			default:
 				vm.raise(vbscript.InternalError, "Unsupported extended opcode")
 			}
@@ -4327,6 +4459,7 @@ aspExecLoop:
 			}
 
 		case OpLine:
+			vm.stmtStartIP = vm.ip - 1
 			if vm.ip+3 < len(vm.bytecode) {
 				vm.lastLine = int(binary.BigEndian.Uint16(vm.bytecode[vm.ip:]))
 				vm.lastColumn = int(binary.BigEndian.Uint16(vm.bytecode[vm.ip+2:]))
@@ -4345,9 +4478,15 @@ aspExecLoop:
 
 		case OpOnErrorResumeNext:
 			vm.onResumeNext = true
+			vm.onErrorGotoActive = false
+			vm.onErrorGotoTarget = -1
+			vm.onErrorInHandler = false
 
 		case OpOnErrorGoto0:
 			vm.onResumeNext = false
+			vm.onErrorGotoActive = false
+			vm.onErrorGotoTarget = -1
+			vm.onErrorInHandler = false
 			vm.errClear()
 
 		// OpArgGlobalRef pushes a VTArgRef that carries the global slot index.
@@ -4356,6 +4495,11 @@ aspExecLoop:
 		case OpArgGlobalRef:
 			idx := int(binary.BigEndian.Uint16(vm.bytecode[vm.ip:]))
 			vm.ip += 2
+			if !vm.isGlobalSlotDeclared(idx) {
+				vm.raiseUndefinedGlobal(idx)
+				vm.push(Value{Type: VTEmpty})
+				continue
+			}
 			vm.push(Value{Type: VTArgRef, Num: int64(idx), Flt: 1.0})
 
 		// OpArgLocalRef pushes a VTArgRef that carries the local slot offset (relative to vm.fp).
@@ -4555,6 +4699,7 @@ aspExecLoop:
 			} else if target.Type == VTArray {
 				vm.push(vm.readArrayElement(target, args))
 			} else {
+				vm.raise(vbscript.TypeMismatch, "Type mismatch")
 				vm.push(Value{Type: VTEmpty})
 			}
 
@@ -6070,6 +6215,12 @@ aspExecLoop:
 			vm.onResumeNext = frame.savedOnResumeNext
 			vm.skipToNextStmt = frame.savedSkipToNextStmt
 			vm.stmtSP = frame.savedStmtSP
+			vm.onErrorGotoActive = frame.savedOnErrorGotoActive
+			vm.onErrorGotoTarget = frame.savedOnErrorGotoTarget
+			vm.onErrorInHandler = frame.savedOnErrorInHandler
+			vm.onErrorWithDepth = frame.savedOnErrorWithDepth
+			vm.onErrorResumeIP = frame.savedOnErrorResumeIP
+			vm.stmtStartIP = frame.savedStmtStartIP
 			if vm.executeGlobalResumeGuard && len(vm.callStack) == 0 {
 				vm.onResumeNext = true
 			}
@@ -10291,19 +10442,31 @@ func (vm *VM) beginUserSubCall(target Value, args []Value, discardReturn bool, b
 		wb = optByRefs[0]
 	}
 	vm.callStack = append(vm.callStack, CallFrame{
-		callee:              target,
-		returnIP:            vm.ip,
-		oldFP:               vm.fp,
-		oldSP:               vm.sp,
-		boundObj:            vm.activeClassObjectID,
-		discard:             discardReturn,
-		byRefs:              wb,
-		savedOnResumeNext:   vm.onResumeNext,
-		savedSkipToNextStmt: vm.skipToNextStmt,
-		savedStmtSP:         vm.stmtSP,
+		callee:                 target,
+		returnIP:               vm.ip,
+		oldFP:                  vm.fp,
+		oldSP:                  vm.sp,
+		boundObj:               vm.activeClassObjectID,
+		discard:                discardReturn,
+		byRefs:                 wb,
+		savedOnResumeNext:      vm.onResumeNext,
+		savedSkipToNextStmt:    vm.skipToNextStmt,
+		savedStmtSP:            vm.stmtSP,
+		savedOnErrorGotoActive: vm.onErrorGotoActive,
+		savedOnErrorGotoTarget: vm.onErrorGotoTarget,
+		savedOnErrorInHandler:  vm.onErrorInHandler,
+		savedOnErrorWithDepth:  vm.onErrorWithDepth,
+		savedOnErrorResumeIP:   vm.onErrorResumeIP,
+		savedStmtStartIP:       vm.stmtStartIP,
 	})
 	vm.activeClassObjectID = boundObjectID
 	vm.onResumeNext = false
+	vm.onErrorGotoActive = false
+	vm.onErrorGotoTarget = -1
+	vm.onErrorInHandler = false
+	vm.onErrorWithDepth = len(vm.withStack)
+	vm.onErrorResumeIP = -1
+	vm.stmtStartIP = -1
 	vm.skipToNextStmt = false
 	vm.fp = vm.sp + 1
 	paramCount := target.UserSubParamCount()
@@ -10410,6 +10573,7 @@ func (vm *VM) beginUserSubCall(target Value, args []Value, discardReturn bool, b
 	} else {
 		vm.sp = vm.fp - 1
 	}
+	vm.stmtSP = vm.sp
 	vm.ip = int(target.Num)
 	return true
 }
@@ -10961,8 +11125,42 @@ type vmUnwindSignal struct{}
 
 var vmUnwindSentinel = &vmUnwindSignal{}
 
+// enterOnErrorGotoHandler unwinds mid-statement temporaries and active With blocks
+// back to the boundary recorded when the faulting statement began, then transfers
+// control to the armed On Error GoTo <label> handler.
+func (vm *VM) enterOnErrorGotoHandler(target int, stmtSP int, stmtStartIP int, withDepth int, vme *VMError) {
+	if stmtSP < -1 {
+		stmtSP = -1
+	}
+	for k := max(stmtSP+1, 0); k <= vm.sp && k < StackSize; k++ {
+		vm.decrementObjectRefCount(vm.stack[k])
+		vm.stack[k] = Value{Type: VTEmpty}
+	}
+	vm.sp = stmtSP
+	if withDepth < 0 {
+		withDepth = 0
+	}
+	if len(vm.withStack) > withDepth {
+		clear(vm.withStack[withDepth:])
+		vm.withStack = vm.withStack[:withDepth]
+	}
+	vm.ip = target
+	vm.onErrorInHandler = true
+	vm.onErrorResumeIP = stmtStartIP
+	vm.skipToNextStmt = false
+	vm.lastError = vme
+	if vm.runDepth > 0 {
+		panic(vmUnwindSentinel)
+	}
+}
+
 func (vm *VM) raiseVMError(vme *VMError) {
 	vm.errSetFromVMError(vme)
+
+	if vm.onErrorGotoActive && !vm.onErrorInHandler {
+		vm.enterOnErrorGotoHandler(vm.onErrorGotoTarget, vm.stmtSP, vm.stmtStartIP, vm.onErrorWithDepth, vme)
+		return
+	}
 
 	if vm.onResumeNext || vm.executeGlobalResumeGuard {
 		vm.lastError = vme
@@ -10971,15 +11169,16 @@ func (vm *VM) raiseVMError(vme *VMError) {
 	}
 
 	// Walk the call stack looking for the nearest ancestor frame whose caller had
-	// On Error Resume Next active (savedOnResumeNext == true). When found, unwind
-	// the call stack to that frame and skip the remainder of the caller's statement
-	// so partial expressions or assignments do not overwrite existing variable values.
+	// On Error Resume Next or an armed On Error GoTo <label> handler active.
+	// When found, unwind the call stack to that frame and either skip the remainder
+	// of the caller's statement (Resume Next) or jump to the handler label (GoTo).
 	for i := len(vm.callStack) - 1; i >= vm.baseCallDepth; i-- {
 		frame := vm.callStack[i]
-		if !frame.savedOnResumeNext {
+		canGoto := frame.savedOnErrorGotoActive && !frame.savedOnErrorInHandler
+		if !frame.savedOnResumeNext && !canGoto {
 			continue
 		}
-		// Decrement ref counts for locals in frames being discarded (error unwind).
+		// Decrement ref counts and clear locals in frames being discarded (error unwind).
 		// Walk from innermost to outermost discarded frame, shrinking fp/sp as we pop.
 		curFP := vm.fp
 		curSP := vm.sp
@@ -10987,21 +11186,49 @@ func (vm *VM) raiseVMError(vme *VMError) {
 			for k := curFP; k <= curSP; k++ {
 				if k >= 0 && k < StackSize {
 					vm.decrementObjectRefCount(vm.stack[k])
+					vm.stack[k] = Value{Type: VTEmpty}
 				}
 			}
 			curSP = vm.callStack[j].oldSP
 			curFP = vm.callStack[j].oldFP
 		}
-		// Unwind to the caller's context, skipping the remainder of the caller's statement.
+		// Release any mid-statement caller temporaries above frame.savedStmtSP.
+		for k := max(frame.savedStmtSP+1, 0); k <= curSP && k < StackSize; k++ {
+			vm.decrementObjectRefCount(vm.stack[k])
+			vm.stack[k] = Value{Type: VTEmpty}
+		}
+		// Unwind to the caller's context.
 		vm.callStack = vm.callStack[:i]
 		vm.sp = frame.savedStmtSP
 		vm.fp = curFP
-		vm.ip = frame.returnIP
 		vm.activeClassObjectID = frame.boundObj
-		vm.onResumeNext = frame.savedOnResumeNext // restore caller's On Error state
 		vm.stmtSP = frame.savedStmtSP
-		vm.skipToNextStmt = true
+		vm.stmtStartIP = frame.savedStmtStartIP
 		vm.lastError = vme
+		if canGoto {
+			withDepth := max(frame.savedOnErrorWithDepth, 0)
+			if len(vm.withStack) > withDepth {
+				clear(vm.withStack[withDepth:])
+				vm.withStack = vm.withStack[:withDepth]
+			}
+			vm.ip = frame.savedOnErrorGotoTarget
+			vm.onResumeNext = false
+			vm.onErrorGotoActive = true
+			vm.onErrorGotoTarget = frame.savedOnErrorGotoTarget
+			vm.onErrorInHandler = true
+			vm.onErrorWithDepth = frame.savedOnErrorWithDepth
+			vm.onErrorResumeIP = frame.savedStmtStartIP
+			vm.skipToNextStmt = false
+		} else {
+			vm.ip = frame.returnIP
+			vm.onResumeNext = frame.savedOnResumeNext // restore caller's On Error state
+			vm.onErrorGotoActive = frame.savedOnErrorGotoActive
+			vm.onErrorGotoTarget = frame.savedOnErrorGotoTarget
+			vm.onErrorInHandler = frame.savedOnErrorInHandler
+			vm.onErrorWithDepth = frame.savedOnErrorWithDepth
+			vm.onErrorResumeIP = frame.savedOnErrorResumeIP
+			vm.skipToNextStmt = true
+		}
 		if vm.runDepth > 0 {
 			panic(vmUnwindSentinel)
 		}
@@ -11009,6 +11236,81 @@ func (vm *VM) raiseVMError(vme *VMError) {
 	}
 
 	panic(vme)
+}
+
+// rebuildGlobalSlotDeclared populates the per-slot declaration slice used for
+// O(1) runtime Option Explicit validation without per-instruction map lookups.
+func (vm *VM) rebuildGlobalSlotDeclared() {
+	if vm == nil {
+		return
+	}
+	count := max(len(vm.Globals), len(vm.globalNames))
+	if cap(vm.globalSlotDeclared) < count {
+		vm.globalSlotDeclared = make([]bool, count)
+	} else {
+		vm.globalSlotDeclared = vm.globalSlotDeclared[:count]
+	}
+	useLowerCache := len(vm.globalNames) == len(vm.baseGlobalNamesLower)
+	for i := range count {
+		if i < vm.userGlobalsStart {
+			vm.globalSlotDeclared[i] = true
+			continue
+		}
+		if i >= len(vm.globalNames) {
+			vm.globalSlotDeclared[i] = false
+			continue
+		}
+		var lower string
+		if useLowerCache {
+			lower = vm.baseGlobalNamesLower[i]
+		} else {
+			lower = strings.ToLower(strings.TrimSpace(vm.globalNames[i]))
+		}
+		vm.globalSlotDeclared[i] = vm.declaredGlobals[lower] || vm.constGlobals[lower]
+	}
+}
+
+// isGlobalSlotDeclared reports whether global slot idx is accessible under the
+// current Option Explicit setting.
+func (vm *VM) isGlobalSlotDeclared(idx int) bool {
+	if !vm.optionExplicit || idx < vm.userGlobalsStart {
+		return true
+	}
+	return idx >= 0 && idx < len(vm.globalSlotDeclared) && vm.globalSlotDeclared[idx]
+}
+
+// markGlobalSlotDeclared marks a global slot as declared in both declaredGlobals
+// and the O(1) globalSlotDeclared bitset.
+func (vm *VM) markGlobalSlotDeclared(idx int, name string) {
+	if vm == nil {
+		return
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower != "" {
+		if vm.declaredGlobals == nil {
+			vm.declaredGlobals = make(map[string]bool)
+		}
+		vm.declaredGlobals[lower] = true
+	}
+	if idx >= 0 && idx < len(vm.globalSlotDeclared) {
+		vm.globalSlotDeclared[idx] = true
+		return
+	}
+	vm.rebuildGlobalSlotDeclared()
+}
+
+// raiseUndefinedGlobal raises a runtime VBScript VariableNotDefined (ERR 500)
+// error for an undeclared global slot under Option Explicit.
+func (vm *VM) raiseUndefinedGlobal(idx int) {
+	name := ""
+	if idx >= 0 && idx < len(vm.globalNames) {
+		name = strings.TrimSpace(vm.globalNames[idx])
+	}
+	if name != "" {
+		vm.raise(vbscript.VariableNotDefined, fmt.Sprintf("Variable is undefined: '%s'", name))
+		return
+	}
+	vm.raise(vbscript.VariableNotDefined, "Variable is undefined")
 }
 
 func (vm *VM) raiseASPIndexOutOfRange() {

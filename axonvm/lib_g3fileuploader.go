@@ -225,19 +225,20 @@ func (f *G3FileUploader) EnumValues() (Value, error) {
 		target = f.parent
 	}
 
-	if f.kind == fuKindFilesCollection {
+	switch f.kind {
+	case fuKindFilesCollection:
 		values := make([]Value, len(target.allFiles))
 		for i, item := range target.allFiles {
 			values[i] = target.newSubObject(fuKindFile, item)
 		}
 		return ValueFromVBArray(NewVBArrayFromValues(0, values)), nil
-	} else if f.kind == fuKindFormCollection {
+	case fuKindFormCollection:
 		values := make([]Value, len(target.allKeys))
 		for i, k := range target.allKeys {
 			values[i] = NewString(k)
 		}
 		return ValueFromVBArray(NewVBArrayFromValues(0, values)), nil
-	} else if f.kind == fuKindUploader {
+	case fuKindUploader:
 		if f.mode == ModeSAFileUp {
 			values := make([]Value, len(target.allKeys))
 			for i, k := range target.allKeys {

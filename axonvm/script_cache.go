@@ -126,7 +126,7 @@ type CachedProgram struct {
 	RecordDecls      []CompiledRecordDecl
 	RecordDeclLookup map[string]int
 
-	// Phase 5: Interface/Class tracking for typed variables.
+	// Interface/Class tracking for typed variables.
 	GlobalClassNames []string // "name:classname"
 	LocalVarTypes    map[string]ValueType
 	LocalClassTypes  map[string]string
@@ -284,7 +284,8 @@ func (p *cachedProgramBinaryPayload) Deserialize(reader io.Reader) error {
 	if err := binary.Read(reader, binary.LittleEndian, &version); err != nil {
 		return err
 	}
-	if version != 1 && version != 2 && version != 8 && version != 10 && version != scriptCacheBinaryVersion && version != 13 {
+	//Check if the version is compatible with the current script cache binary.
+	if version != scriptCacheBinaryVersion {
 		return NewAxonASPError(ErrInvalidCacheVersion, nil, ErrInvalidCacheVersion.String(), "", 0)
 	}
 

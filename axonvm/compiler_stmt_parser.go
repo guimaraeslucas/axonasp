@@ -131,12 +131,30 @@ func (c *Compiler) parseStatement() {
 					panic(c.vbCompileError(vbscript.ExpectedNext, "Expected 'Next' after 'On Error Resume'"))
 				} else if c.matchKeywordOrIdentifier(vbscript.KeywordGoto, "goto") {
 					c.move()
-					if lit, ok := c.next.(*vbscript.DecIntegerLiteralToken); ok && lit.Value == 0 {
+					if lit, ok := c.next.(*vbscript.DecIntegerLiteralToken); ok {
 						c.move()
-						c.emit(OpOnErrorGoto0)
+						if lit.Value == 0 {
+							c.emit(OpOnErrorGoto0)
+						} else {
+							c.emitOnErrorGoToLabel(fmt.Sprintf("%d", lit.Value))
+						}
 						return
 					}
-					panic(c.vbCompileError(vbscript.SyntaxError, "Expected '0' after 'On Error GoTo'"))
+					if c.matchPunctuation(vbscript.PunctMinus) {
+						c.move()
+						if lit, ok := c.next.(*vbscript.DecIntegerLiteralToken); ok && lit.Value == 1 {
+							c.move()
+							c.emitExt(ExtOpOnErrorGotoMinus1)
+							return
+						}
+						panic(c.vbCompileError(vbscript.SyntaxError, "Expected '0', '-1', or label after 'On Error GoTo'"))
+					}
+					if c.isIdentifierLikeToken(c.next) {
+						name := c.expectIdentifier()
+						c.emitOnErrorGoToLabel(name)
+						return
+					}
+					panic(c.vbCompileError(vbscript.SyntaxError, "Expected '0' or label after 'On Error GoTo'"))
 				}
 				panic(c.vbCompileError(vbscript.SyntaxError, "Expected 'Resume Next' or 'GoTo 0' after 'On Error'"))
 			}
@@ -178,6 +196,29 @@ func (c *Compiler) parseStatement() {
 				name = c.expectIdentifier()
 			}
 			c.emitGoTo(name)
+			return
+		case vbscript.KeywordResume:
+			c.move()
+			if c.checkKeyword(vbscript.KeywordNext) || c.matchKeywordOrIdentifier(vbscript.KeywordNext, "next") {
+				c.move()
+				c.emitExt(ExtOpResumeNext)
+				return
+			}
+			if lit, ok := c.next.(*vbscript.DecIntegerLiteralToken); ok {
+				c.move()
+				if lit.Value == 0 {
+					c.emitExt(ExtOpResume)
+				} else {
+					c.emitResumeLabel(fmt.Sprintf("%d", lit.Value))
+				}
+				return
+			}
+			if c.isIdentifierLikeToken(c.next) {
+				name := c.expectIdentifier()
+				c.emitResumeLabel(name)
+				return
+			}
+			c.emitExt(ExtOpResume)
 			return
 		case vbscript.KeywordSub:
 			c.parseSubFunction(false)
@@ -358,9 +399,7 @@ func (c *Compiler) parseStatement() {
 			c.parseWithStatement()
 		case vbscript.KeywordCall:
 			c.move()
-			// Parse the callee (function/subroutine name or member access)
-			c.parseExpression(PrecNone)
-			c.emit(OpPop)
+			c.parseCallStatement()
 		case vbscript.KeywordOpen:
 			c.parseOpenStatement()
 		case vbscript.KeywordPrint:
@@ -859,7 +898,6 @@ func (c *Compiler) parseStatement() {
 			// table (local scope), so after the first use the name would look like a known
 			// variable and a forward Sub/Function reference could no longer be detected.
 			lowerName := strings.ToLower(name)
-			isKnownZeroArgSub := c.globalZeroArgSubs[lowerName] || c.globalZeroArgFuncs[lowerName]
 			// Only names the user really declared count here: Dim, ReDim, Const, Static,
 			// procedure parameters and the Function return slot are all registered in
 			// declaredLocals/constLocals by their declaration paths, while compiler-created
@@ -880,7 +918,7 @@ func (c *Compiler) parseStatement() {
 			// reference by patchForwardCallSites without instruction-pointer drift.
 			isUnresolvedTargetLoad := op == OpGetGlobal || op == OpGetLocal
 
-			if !c.isStatementEnd() {
+			if !c.isStatementEnd() && !c.checkKeyword(vbscript.KeywordElse) {
 				argCount := 0
 				for {
 					if comma, ok := c.next.(*vbscript.PunctuationToken); ok && comma.Type == vbscript.PunctComma {
@@ -914,20 +952,11 @@ func (c *Compiler) parseStatement() {
 				if isUnresolvedTargetLoad {
 					c.registerForwardCallPatch(name, loadPos)
 				}
-			} else if isKnownZeroArgSub || (!isKnownDeclaredVariable && isUnresolvedTargetLoad) {
+			} else {
 				// Zero-argument bare Sub/Function call: the identifier is alone on the
 				// statement line with no "=", "(", or "." following it. In VBScript this
-				// invokes the Sub/Function, discarding any return value.
-				//
-				// Two cases:
-				//   1. Backward reference — the Sub/Function was declared above the call
-				//      site; its name is tracked in globalZeroArgSubs/globalZeroArgFuncs.
-				//   2. Forward reference — the Sub/Function is declared below the call
-				//      site and its name is not yet tracked. The load is emitted
-				//      optimistically as a call target (OpGetGlobal at page scope, an implicit
-				//      OpGetLocal slot inside a procedure); patchForwardCallSites rewrites it
-				//      when the declaration is parsed. If the target is never resolved as a
-				//      Sub/Function, the runtime pushes VTEmpty for non-callable values.
+				// invokes the Sub/Function, discarding any return value, or raises Type mismatch
+				// at runtime if the target is non-callable.
 				c.emit(OpCall, 0)
 				if !isKnownDeclaredVariable && isUnresolvedTargetLoad {
 					c.registerForwardCallPatch(name, loadPos)
@@ -1080,6 +1109,9 @@ func (c *Compiler) parseStatementCallChain() bool {
 // global increment/decrement opcode when the target resolves to a global slot.
 func (c *Compiler) tryOptimizeGlobalIncrementAssignment(rhsStart int, op OpCode, idx int) bool {
 	if op != OpSetGlobal || rhsStart < 0 || rhsStart >= len(c.bytecode) {
+		return false
+	}
+	if c.optionExplicit && !c.isGlobalSlotCompileTimeDeclared(idx) {
 		return false
 	}
 	code := c.bytecode[rhsStart:]
@@ -2565,6 +2597,9 @@ func (c *Compiler) parseStaticStatement() {
 
 			if isArray {
 				c.tryParseArrayDeclaration(name)
+				if declaredType == VTEmpty {
+					declaredType, udtName = c.parseAsTypeClause()
+				}
 			}
 
 			// For non-array, non-record types, initialize to default
@@ -2742,6 +2777,9 @@ func (c *Compiler) parseScopedVariableDeclaration() {
 		declaredType, udtName := c.parseAsTypeClause()
 
 		isArray := c.tryParseArrayDeclaration(name)
+		if isArray && declaredType == VTEmpty {
+			declaredType, udtName = c.parseAsTypeClause()
+		}
 		if isArray {
 			if p, ok := c.next.(*vbscript.PunctuationToken); ok && p.Type == vbscript.PunctEqual {
 				panic(c.vbSyntaxError(vbscript.ExpectedEndOfStatement))
@@ -2827,8 +2865,8 @@ func (c *Compiler) parseAsTypeClause() (ValueType, string) {
 
 // emitTypedInit records a VB6 As Type declaration for a variable in the compiler's type maps.
 func (c *Compiler) emitTypedInit(name string, declaredType ValueType, udtName string, isArray bool) {
-	if declaredType == VTEmpty {
-		return // No type declaration, standard variant behavior
+	if declaredType == VTEmpty || isArray {
+		return // No scalar type constraint on Variant or array slots
 	}
 	lower := strings.ToLower(name)
 
@@ -2886,6 +2924,9 @@ func (c *Compiler) parseDimStatement() {
 		declaredType, udtName := c.parseAsTypeClause()
 
 		isArray := c.tryParseArrayDeclaration(name)
+		if isArray && declaredType == VTEmpty {
+			declaredType, udtName = c.parseAsTypeClause()
+		}
 		if isArray {
 			if p, ok := c.next.(*vbscript.PunctuationToken); ok && p.Type == vbscript.PunctEqual {
 				panic(c.vbSyntaxError(vbscript.ExpectedEndOfStatement))
@@ -2945,6 +2986,7 @@ func (c *Compiler) parseReDimStatement() {
 		}
 		_ = argCount
 		c.emitSetForName(name)
+		_, _ = c.parseAsTypeClause()
 
 		if p, ok := c.next.(*vbscript.PunctuationToken); ok && p.Type == vbscript.PunctComma {
 			c.move()
@@ -3046,6 +3088,80 @@ func (c *Compiler) emitBuiltinTarget(name string) {
 	c.emit(op, idx)
 }
 
+// parseCallStatement compiles a Call statement, ensuring bare identifiers emit OpCall 0
+// so undefined targets raise a runtime Type mismatch instead of becoming silent no-ops.
+func (c *Compiler) parseCallStatement() {
+	token := c.next
+	var name string
+	isIdentifier := false
+	switch t := token.(type) {
+	case *vbscript.IdentifierToken:
+		name = t.Name
+		isIdentifier = true
+	case *vbscript.ExtendedIdentifierToken:
+		name = strings.TrimSuffix(strings.TrimPrefix(t.Name, "["), "]")
+		isIdentifier = true
+	case *vbscript.KeywordOrIdentifierToken:
+		name = t.Name
+		isIdentifier = true
+	}
+
+	if isIdentifier {
+		c.move()
+		if p, ok := c.next.(*vbscript.PunctuationToken); ok && (p.Type == vbscript.PunctLParen || p.Type == vbscript.PunctDot) {
+			prefixRule := c.getPrefixRule(token)
+			if prefixRule == nil {
+				panic(c.vbCompileErrorAtToken(vbscript.SyntaxError, token, fmt.Sprintf("Syntax error: Unexpected token %T in Call statement", token)))
+			}
+			prefixRule(c, token)
+			for PrecNone < c.getPrecedence(c.next) {
+				infixToken := c.move()
+				infixRule := c.getInfixRule(infixToken)
+				if infixRule == nil {
+					break
+				}
+				infixRule(c, infixToken)
+			}
+			c.emit(OpPop)
+			return
+		}
+
+		if c.compileImplicitClassStatementCall(name, false) {
+			return
+		}
+		if c.isLocal && c.currentClassName == "" && c.currentFunctionName != "" && strings.EqualFold(name, c.currentFunctionName) {
+			if idx, exists := c.Globals.Get(name); exists {
+				c.emit(OpGetGlobal, idx)
+				c.emit(OpCall, 0)
+				c.emit(OpPop)
+				return
+			}
+		}
+
+		lowerName := strings.ToLower(name)
+		isKnownDeclaredVariable := c.declaredGlobals[lowerName] || c.constGlobals[lowerName]
+		if !isKnownDeclaredVariable && c.isLocal {
+			if c.declaredLocals[lowerName] || c.constLocals[lowerName] {
+				isKnownDeclaredVariable = true
+			} else if _, sok := c.staticLocals[lowerName]; sok {
+				isKnownDeclaredVariable = true
+			}
+		}
+
+		op, idx := c.resolveVar(name)
+		loadPos := c.emit(op, idx)
+		c.emit(OpCall, 0)
+		if !isKnownDeclaredVariable && (op == OpGetGlobal || op == OpGetLocal) {
+			c.registerForwardCallPatch(name, loadPos)
+		}
+		c.emit(OpPop)
+		return
+	}
+
+	c.parseExpression(PrecNone)
+	c.emit(OpPop)
+}
+
 // compileImplicitClassStatementCall compiles same-class method calls used in statement position.
 func (c *Compiler) compileImplicitClassStatementCall(name string, hasParen bool) bool {
 	if c == nil || c.currentClassName == "" || (!c.isLocal && !c.dynamicMemberResolution) {
@@ -3105,7 +3221,7 @@ func (c *Compiler) compileImplicitClassStatementCall(name string, hasParen bool)
 	}
 
 	argCount := 0
-	if !c.isStatementEnd() {
+	if !c.isStatementEnd() && !c.checkKeyword(vbscript.KeywordElse) {
 		for {
 			if comma, ok := c.next.(*vbscript.PunctuationToken); ok && comma.Type == vbscript.PunctComma {
 				emptyIdx := c.addConstant(NewEmpty())
@@ -3844,7 +3960,7 @@ func (c *Compiler) emitForLoopStepUpdate(loopVarName string, hasUnitStep bool, u
 			return
 		}
 	}
-	if hasUnitStep && opLoopGet == OpGetGlobal {
+	if hasUnitStep && opLoopGet == OpGetGlobal && (!c.optionExplicit || c.isGlobalSlotCompileTimeDeclared(idxLoopGet)) {
 		if unitStep == 1 {
 			c.emit(OpIncGlobalInt, idxLoopGet)
 			return
@@ -4095,7 +4211,7 @@ func (c *Compiler) parseForToStatement() {
 		)
 		return
 	}
-	if hasUnitStep && opLoopGet == OpGetGlobal && opEndGet == OpGetGlobal {
+	if hasUnitStep && opLoopGet == OpGetGlobal && opEndGet == OpGetGlobal && (!c.optionExplicit || c.isGlobalSlotCompileTimeDeclared(idxLoopGet)) {
 		c.parseForToStatementFastPathGlobal(
 			loopVarName, idxLoopGet, idxEndGet, unitStep,
 			initConst, initIsConst, limitConst, limitIsConst,

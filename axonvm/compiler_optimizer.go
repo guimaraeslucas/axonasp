@@ -759,6 +759,26 @@ func (c *Compiler) optimizeLocalCopyPropagationPass() bool {
 			OpJSJumpIfLessFast,
 			OpCall, OpCallMember, OpCallBuiltin, OpJSCall, OpJSCallMember, OpJSTailCall, OpJSTailCallMember, OpJSNew:
 			clear(alias)
+
+		case OpExtPrefix:
+			if ip+1 < len(c.bytecode) {
+				extOp := ExtOpCode(c.bytecode[ip+1])
+				switch extOp {
+				case ExtOpAddLocalConst, ExtOpConcatLocalConst:
+					if ip+4 <= len(c.bytecode) {
+						written := binary.BigEndian.Uint16(c.bytecode[ip+2 : ip+4])
+						delete(alias, written)
+						for k, v := range alias {
+							if v == written {
+								delete(alias, k)
+							}
+						}
+					}
+				case ExtOpJumpLocalIfFalse, ExtOpJumpGlobalIfFalse, ExtOpJSJumpNameIfFalse,
+					ExtOpRaiseEvent, ExtOpResume, ExtOpResumeNext, ExtOpResumeLabel:
+					clear(alias)
+				}
+			}
 		}
 
 		ip = instrEnd
@@ -902,6 +922,20 @@ func collectJumpTargets(bytecode []byte) map[int]struct{} {
 			// (after nameConstIdx(2), limitConstIdx(2)).
 			if ip+8 <= len(bytecode) {
 				targets[int(binary.BigEndian.Uint32(bytecode[ip+4:]))] = struct{}{}
+			}
+		case OpExtPrefix:
+			if size > 0 && ip < len(bytecode) {
+				extOp := ExtOpCode(bytecode[ip])
+				switch extOp {
+				case ExtOpOnErrorGotoLabel, ExtOpResumeLabel:
+					if ip+5 <= len(bytecode) {
+						targets[int(binary.BigEndian.Uint32(bytecode[ip+1:]))] = struct{}{}
+					}
+				case ExtOpJumpLocalIfFalse, ExtOpJumpGlobalIfFalse, ExtOpJSJumpNameIfFalse:
+					if ip+7 <= len(bytecode) {
+						targets[int(binary.BigEndian.Uint32(bytecode[ip+3:]))] = struct{}{}
+					}
+				}
 			}
 		}
 		ip += size
@@ -1067,6 +1101,11 @@ func (c *Compiler) optimizeFusedLoadBranchPass() bool {
 		if op == OpGetLocal && jumpOp == OpJumpIfFalse {
 			fusedOp = ExtOpJumpLocalIfFalse
 		} else if op == OpGetGlobal && jumpOp == OpJumpIfFalse {
+			gidx := int(binary.BigEndian.Uint16(c.bytecode[i+1 : i+3]))
+			if c.optionExplicit && !c.isGlobalSlotCompileTimeDeclared(gidx) {
+				i += loadSize
+				continue
+			}
 			fusedOp = ExtOpJumpGlobalIfFalse
 		} else if op == OpJSGetName && jumpOp == OpJSJumpIfFalse {
 			fusedOp = ExtOpJSJumpNameIfFalse
@@ -1173,6 +1212,10 @@ func (c *Compiler) optimizeInPlaceMathPass() bool {
 		if op == OpGetLocal && binOp == OpAdd {
 			fusedOp = ExtOpAddLocalConst
 		} else if op == OpGetGlobal && binOp == OpSub {
+			if c.optionExplicit && !c.isGlobalSlotCompileTimeDeclared(int(idx)) {
+				i += loadSize
+				continue
+			}
 			fusedOp = ExtOpSubGlobalConst
 		} else if op == OpGetLocal && binOp == OpConcat {
 			fusedOp = ExtOpConcatLocalConst

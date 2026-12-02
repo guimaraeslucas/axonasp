@@ -2726,6 +2726,7 @@ func (vm *VM) jsSetName(name string, val Value) {
 	}
 	if idx, ok := vm.lookupJSGlobalIndex(name); ok {
 		vm.Globals[idx] = val
+		vm.markGlobalSlotDeclared(idx, name)
 		return
 	}
 
@@ -2795,6 +2796,7 @@ func (vm *VM) jsBridgeToVBGlobal(name string, val Value) {
 	}
 	if idx, ok := vm.globalNameIndex[strings.ToLower(name)]; ok && idx >= 0 && idx < len(vm.Globals) {
 		vm.Globals[idx] = val
+		vm.markGlobalSlotDeclared(idx, name)
 	}
 	vm.jsBridgeIntrinsicsToVBGlobals()
 }
@@ -2823,6 +2825,7 @@ func (vm *VM) jsBridgeIntrinsicsToVBGlobals() {
 			continue
 		}
 		vm.Globals[idx] = val
+		vm.markGlobalSlotDeclared(idx, name)
 	}
 }
 
