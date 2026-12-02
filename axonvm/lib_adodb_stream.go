@@ -272,7 +272,9 @@ func (vm *VM) adodbWrite(stream *adodbStreamNativeObject, args []Value) {
 		return
 	}
 
-	data := vbByteStringToBytes(args[0].String())
+	// Accept both a VB byte-string and an array of byte values (e.g. XMLHTTP.responseBody),
+	// the same way Response.BinaryWrite does.
+	data := vm.valueToBinaryBytes(args[0])
 	vm.adodbWriteBytes(stream, data)
 }
 
