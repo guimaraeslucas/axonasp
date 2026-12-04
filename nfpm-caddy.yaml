@@ -1,6 +1,6 @@
 # nfpm-caddy.yaml
 name: "axonasp-caddy"
-arch: "amd64"
+arch: "${GOARCH}" # Injected by GitHub Actions
 platform: "linux"
 version: "${VERSION}" # Injected by GitHub Actions
 section: "web"

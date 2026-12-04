@@ -1,7 +1,6 @@
 Add-Type -AssemblyName System.Net.Http
 
-$url = "http://localhost:8801/g3pix-cms/"
-#$url = "http://localhost:8801/manual/"
+$url = "http://localhost:8801/manual/"
 $totalRequests = 2000 # Simultaneous requests 
 
 Write-Host "Starting requests $totalRequests for $url..." -ForegroundColor Cyan

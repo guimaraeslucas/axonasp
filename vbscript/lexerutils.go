@@ -233,7 +233,7 @@ func GetDate(s string) (time.Time, error) {
 		"2-Jan-2006 15:04:05",
 		"2-Jan-2006 3:04:05 PM",
 		time.RFC3339,
-		time.RFC3339Nano,		
+		time.RFC3339Nano,
 	}
 
 	for _, format := range formats {

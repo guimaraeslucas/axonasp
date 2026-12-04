@@ -4,6 +4,8 @@
 
 The G3Pix AxonASP Caddy module provides an integrated HTTP handler that executes Classic ASP applications natively within the Caddy web server. Running AxonASP as a Caddy module is the easiest deployment model because it eliminates the need to configure, manage, and monitor separate FastCGI workers, upstream reverse proxy pools, or Unix domain sockets.
 
+**Production Status:** The G3Pix AxonASP Caddy module has graduated from experimental status after testing. It performs on par with the standalone AxonASP server and is ready for production deployments.
+
 Key advantages of the Caddy module integration include:
 
 - **Zero-Process Architecture:** The AxonASP VBScript and JavaScript runtime executes directly inside Caddy HTTP request handlers without external worker daemons.
@@ -17,7 +19,7 @@ You can obtain the custom Caddy server with the AxonASP module pre-packaged or c
 
 ### Pre-Compiled Release Binaries
 
-Pre-compiled Caddy executables containing the embedded AxonASP module are published on the official AxonASP repository release channel. Download the executable corresponding to your target platform (Windows, Linux, or macOS) from the repository releases page and place it in your system binary path (for example, `/usr/local/bin/caddy` or `C:\caddy\caddy.exe`).
+Pre-compiled Caddy executables containing the embedded AxonASP module are published on the official AxonASP repository release channel. Download the executable corresponding to your target platform (Windows amd64, Linux amd64 and arm64, or macOS arm64) from the repository releases page and place it in your system binary path (for example, `/usr/local/bin/caddy` or `C:\caddy\caddy.exe`).
 
 ### Compiling from Source with xcaddy
 
