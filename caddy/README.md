@@ -1,8 +1,8 @@
-# AxonASP Caddy Module (Experimental)
+# AxonASP Caddy Module
 
 Welcome to the **AxonASP Caddy Module**! This implementation allows you to run AxonASP directly inside [Caddy](https://caddyserver.com/), a powerful, widely-used, and highly extensible enterprise-grade web server.
 
-> **Note:** This implementation is **experimental**, so config keys may change to keep it as compatible and easy to use with Caddy server as possible.
+> **Status: Production-Ready.** The AxonASP Caddy module has been tested and has graduated from experimental status. It performs on par with the standalone AxonASP server and is ready for use in production environments.
 
 ## Why Caddy?
 

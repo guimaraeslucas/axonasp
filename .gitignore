@@ -36,14 +36,6 @@ Thumbs.db
 #*.sql
 *.db
 
-# Windows resource files 
-cli/resource.syso
-fastcgi/resource.syso
-mcp/resource.syso
-server/resource.syso
-testesuite/resource.syso
-service/resource.syso
-
 #setup for inno
 setup/
 
