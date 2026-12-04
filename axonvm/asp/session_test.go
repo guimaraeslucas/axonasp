@@ -593,3 +593,53 @@ func TestSessionDeletedOrAbandonedDoesNotResurrectOnSave(t *testing.T) {
 		t.Fatalf("expected abandoned session not to be written on Save, got err=%v", err)
 	}
 }
+
+// TestSessionStoreDrainsPendingAsyncWritesOnDirSwitchAndStop verifies queued async saves finish before directory teardown.
+func TestSessionStoreDrainsPendingAsyncWritesOnDirSwitchAndStop(t *testing.T) {
+	t.Cleanup(func() { SetSessionStorageDir("") })
+
+	for i := range 25 {
+		dirDefault, err := os.MkdirTemp("", "axonasp-drain-default-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp default (%d) failed: %v", i, err)
+		}
+		SetSessionStorageDir(dirDefault)
+		session, err := CreateSession()
+		if err != nil {
+			_ = os.RemoveAll(dirDefault)
+			t.Fatalf("CreateSession (%d) failed: %v", i, err)
+		}
+		session.Set("Iter", NewApplicationInteger(int64(i)))
+		if !session.QueueSaveIfDirty() {
+			_ = os.RemoveAll(dirDefault)
+			t.Fatalf("expected QueueSaveIfDirty to enqueue default session (%d)", i)
+		}
+		SetSessionStorageDir("")
+		if err := os.RemoveAll(dirDefault); err != nil {
+			t.Fatalf("os.RemoveAll after SetSessionStorageDir (%d) failed: %v", i, err)
+		}
+
+		dirStore, err := os.MkdirTemp("", "axonasp-drain-store-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp store (%d) failed: %v", i, err)
+		}
+		store := NewSessionStore(dirStore)
+		store.StartAutoFlush(time.Minute)
+		storeSession, err := store.CreateSession()
+		if err != nil {
+			store.StopAutoFlush()
+			_ = os.RemoveAll(dirStore)
+			t.Fatalf("store.CreateSession (%d) failed: %v", i, err)
+		}
+		storeSession.Set("Iter", NewApplicationInteger(int64(i)))
+		if !storeSession.QueueSaveIfDirty() {
+			store.StopAutoFlush()
+			_ = os.RemoveAll(dirStore)
+			t.Fatalf("expected QueueSaveIfDirty to enqueue store session (%d)", i)
+		}
+		store.StopAutoFlush()
+		if err := os.RemoveAll(dirStore); err != nil {
+			t.Fatalf("os.RemoveAll after StopAutoFlush (%d) failed: %v", i, err)
+		}
+	}
+}

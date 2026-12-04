@@ -64,8 +64,13 @@ type Session struct {
 	deleted          bool
 }
 
+type sessionWriteJob struct {
+	session *Session
+	store   *SessionStore
+}
+
 // sessionWriteQueue is a buffered channel for asynchronous session persistence.
-var sessionWriteQueue = make(chan *Session, 10000)
+var sessionWriteQueue = make(chan sessionWriteJob, 10000)
 
 func init() {
 	// Start background session writers to offload disk I/O from request threads.
@@ -77,12 +82,14 @@ func init() {
 
 // sessionWriterWorker listens for dirty sessions and persists them to disk.
 func sessionWriterWorker() {
-	for s := range sessionWriteQueue {
-		if s == nil {
-			continue
+	for job := range sessionWriteQueue {
+		if job.session != nil {
+			// Save performing actual disk I/O.
+			_ = job.session.Save()
 		}
-		// Save performing actual disk I/O.
-		_ = s.Save()
+		if job.store != nil {
+			job.store.endAsyncWrite()
+		}
 	}
 }
 
@@ -114,6 +121,41 @@ type SessionStore struct {
 	autoFlushMu   sync.Mutex
 	autoFlushStop chan struct{}
 	autoFlushDone chan struct{}
+
+	writeMu       sync.Mutex
+	writeCond     *sync.Cond
+	pendingWrites int
+}
+
+// beginAsyncWrite records one queued asynchronous save operation for this store.
+func (st *SessionStore) beginAsyncWrite() {
+	st.writeMu.Lock()
+	st.pendingWrites++
+	st.writeMu.Unlock()
+}
+
+// endAsyncWrite marks one queued asynchronous save operation complete and wakes any waiters.
+func (st *SessionStore) endAsyncWrite() {
+	st.writeMu.Lock()
+	if st.pendingWrites > 0 {
+		st.pendingWrites--
+	}
+	if st.pendingWrites == 0 && st.writeCond != nil {
+		st.writeCond.Broadcast()
+	}
+	st.writeMu.Unlock()
+}
+
+// WaitPendingWrites blocks until all queued asynchronous session saves for this store have completed.
+func (st *SessionStore) WaitPendingWrites() {
+	st.writeMu.Lock()
+	if st.writeCond == nil {
+		st.writeCond = sync.NewCond(&st.writeMu)
+	}
+	for st.pendingWrites > 0 {
+		st.writeCond.Wait()
+	}
+	st.writeMu.Unlock()
 }
 
 // NewSessionStore creates a SessionStore bound to storageDir (or the default session directory when empty).
@@ -137,8 +179,9 @@ func (st *SessionStore) StorageDir() string {
 	return st.storageDir
 }
 
-// SetStorageDir updates the directory where this store persists session files.
+// SetStorageDir updates the directory where this store persists session files after draining pending writes.
 func (st *SessionStore) SetStorageDir(path string) {
+	st.WaitPendingWrites()
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
 		trimmed = defaultSessionStorageDir()
@@ -150,7 +193,7 @@ func (st *SessionStore) SetStorageDir(path string) {
 	st.mu.Unlock()
 }
 
-// CleanStorageDir clears all registered in-memory sessions and deletes all files and subdirectories in the store directory.
+// CleanStorageDir clears all registered in-memory sessions, drains pending writes, and deletes all files and subdirectories in the store directory.
 func (st *SessionStore) CleanStorageDir() error {
 	st.mu.Lock()
 	dir := st.storageDir
@@ -163,6 +206,8 @@ func (st *SessionStore) CleanStorageDir() error {
 	}
 	st.registry = make(map[string]*Session)
 	st.mu.Unlock()
+
+	st.WaitPendingWrites()
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -522,6 +567,11 @@ func (s *Session) SaveIfDirty() error {
 	return s.Save()
 }
 
+// WaitPendingSessionWrites blocks until all queued asynchronous saves on the default store complete.
+func WaitPendingSessionWrites() {
+	defaultSessionStore.WaitPendingWrites()
+}
+
 // QueueSaveIfDirty pushes the session to the background write queue if it has pending changes.
 func (s *Session) QueueSaveIfDirty() bool {
 	s.mu.RLock()
@@ -530,16 +580,23 @@ func (s *Session) QueueSaveIfDirty() bool {
 	deleted := s.deleted
 	version := s.version
 	lastSaved := s.lastSavedVersion
+	store := s.store
 	s.mu.RUnlock()
 
 	if abandoned || deleted || !dirty || version <= lastSaved {
 		return false
 	}
 
+	if store == nil {
+		store = defaultSessionStore
+	}
+	store.beginAsyncWrite()
+
 	select {
-	case sessionWriteQueue <- s:
+	case sessionWriteQueue <- sessionWriteJob{session: s, store: store}:
 		return true
 	default:
+		store.endAsyncWrite()
 		println("Warning: Session write queue overflow. Persistence delayed for session:", s.ID)
 		return false
 	}
@@ -870,7 +927,7 @@ func (st *SessionStore) StartAutoFlush(interval time.Duration) {
 	}(stop, done)
 }
 
-// StopAutoFlush stops the background flusher and flushes pending dirty sessions in this store.
+// StopAutoFlush stops the background flusher, flushes pending dirty sessions, and drains queued writes in this store.
 func (st *SessionStore) StopAutoFlush() {
 	st.autoFlushMu.Lock()
 	stop := st.autoFlushStop
@@ -885,6 +942,7 @@ func (st *SessionStore) StopAutoFlush() {
 	if done != nil {
 		<-done
 	}
+	st.WaitPendingWrites()
 }
 
 // StartSessionAutoFlush starts a background flusher for dirty sessions in the default store.

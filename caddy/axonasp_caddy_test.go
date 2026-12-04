@@ -145,6 +145,7 @@ func TestAxonLiveEndpointHandling(t *testing.T) {
 		SiteName:      "test_axonlive",
 		GlobalAsaPath: filepath.Join(tempDir, "global.asa"),
 	}
+	t.Cleanup(func() { _ = a.Cleanup() })
 	_ = os.WriteFile(filepath.Join(tempDir, "global.asa"), []byte(""), 0644)
 
 	mockHandler := caddyhttpHandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
