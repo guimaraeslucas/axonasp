@@ -89,6 +89,24 @@ func initViper() *viper.Viper {
 	return v
 }
 
+// NewViperFromFile loads a dedicated Viper configuration instance from configPath
+// and applies environment variable overrides when global.viper_automatic_env is enabled.
+func NewViperFromFile(configPath string) (*viper.Viper, error) {
+	v := viper.New()
+	v.SetConfigType("toml")
+	v.SetConfigFile(configPath)
+	if err := v.ReadInConfig(); err != nil {
+		return nil, err
+	}
+
+	if v.GetBool("global.viper_automatic_env") {
+		v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+		v.AutomaticEnv()
+	}
+
+	return v, nil
+}
+
 // EnableWatchIfConfigured enables Viper file watching only when global.viper_watch_config is true.
 func EnableWatchIfConfigured(v *viper.Viper, onChange func(fsnotify.Event)) bool {
 	if v == nil || !v.GetBool("global.viper_watch_config") {
