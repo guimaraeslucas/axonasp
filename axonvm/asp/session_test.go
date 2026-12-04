@@ -257,9 +257,7 @@ func TestFlushRegisteredSessions(t *testing.T) {
 	SetSessionStorageDir(filepath.Join(tempDir, "session"))
 	t.Cleanup(func() { SetSessionStorageDir("") })
 
-	sessionRegistryMu.Lock()
-	sessionRegistry = make(map[string]*Session)
-	sessionRegistryMu.Unlock()
+	defaultSessionStore.resetRegistry()
 
 	session := NewSessionWithID("flush-1")
 	registerSession(session)
@@ -286,9 +284,7 @@ func TestFlushRegisteredSessionsRemovesExpiredRegistered(t *testing.T) {
 	SetSessionStorageDir(filepath.Join(tempDir, "session"))
 	t.Cleanup(func() { SetSessionStorageDir("") })
 
-	sessionRegistryMu.Lock()
-	sessionRegistry = make(map[string]*Session)
-	sessionRegistryMu.Unlock()
+	defaultSessionStore.resetRegistry()
 
 	session := NewSessionWithID("expired-registered")
 	session.SetTimeout(1)
@@ -320,9 +316,7 @@ func TestFlushRegisteredSessionsRemovesExpiredOrphanedDiskSession(t *testing.T) 
 	SetSessionStorageDir(filepath.Join(tempDir, "session"))
 	t.Cleanup(func() { SetSessionStorageDir("") })
 
-	sessionRegistryMu.Lock()
-	sessionRegistry = make(map[string]*Session)
-	sessionRegistryMu.Unlock()
+	defaultSessionStore.resetRegistry()
 
 	expired := NewSessionWithID("orphan-expired")
 	expired.SetTimeout(1)
@@ -353,5 +347,249 @@ func TestFlushRegisteredSessionsRemovesExpiredOrphanedDiskSession(t *testing.T) 
 	}
 	if _, err := os.Stat(sessionFilePath(active.ID)); err != nil {
 		t.Fatalf("expected active orphaned session file to remain, got err=%v", err)
+	}
+}
+
+// TestSessionStoreIsolationAndCleanup verifies site-isolated stores honor default and script-defined timeouts independently.
+func TestSessionStoreIsolationAndCleanup(t *testing.T) {
+	dirA := filepath.Join(t.TempDir(), "site_a", "sessions")
+	dirB := filepath.Join(t.TempDir(), "site_b", "sessions")
+	storeA := NewSessionStore(dirA)
+	storeB := NewSessionStore(dirB)
+
+	sAScriptExpired, err := storeA.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession storeA script expired failed: %v", err)
+	}
+	sAScriptExpired.SetTimeout(1)
+	sAScriptExpired.mu.Lock()
+	sAScriptExpired.LastAccessed = time.Now().Add(-2 * time.Minute)
+	sAScriptExpired.mu.Unlock()
+	if err := sAScriptExpired.Save(); err != nil {
+		t.Fatalf("Save sAScriptExpired failed: %v", err)
+	}
+
+	sADefaultExpired, err := storeA.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession storeA default expired failed: %v", err)
+	}
+	sADefaultExpired.mu.Lock()
+	sADefaultExpired.LastAccessed = time.Now().Add(-21 * time.Minute)
+	sADefaultExpired.mu.Unlock()
+	if err := sADefaultExpired.Save(); err != nil {
+		t.Fatalf("Save sADefaultExpired failed: %v", err)
+	}
+
+	sAActive, err := storeA.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession storeA active failed: %v", err)
+	}
+	sAActive.SetTimeout(60)
+	if err := sAActive.Save(); err != nil {
+		t.Fatalf("Save sAActive failed: %v", err)
+	}
+
+	sBExpired, err := storeB.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession storeB expired failed: %v", err)
+	}
+	sBExpired.SetTimeout(1)
+	sBExpired.mu.Lock()
+	sBExpired.LastAccessed = time.Now().Add(-2 * time.Minute)
+	sBExpired.mu.Unlock()
+	if err := sBExpired.Save(); err != nil {
+		t.Fatalf("Save sBExpired failed: %v", err)
+	}
+
+	if err := storeA.FlushRegisteredSessions(false); err != nil {
+		t.Fatalf("storeA FlushRegisteredSessions failed: %v", err)
+	}
+
+	if _, err := os.Stat(sessionFilePathInDir(dirA, sAScriptExpired.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected script-expired session in storeA to be deleted, got err=%v", err)
+	}
+	if _, err := os.Stat(sessionFilePathInDir(dirA, sADefaultExpired.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected default-expired session in storeA to be deleted, got err=%v", err)
+	}
+	if _, err := os.Stat(sessionFilePathInDir(dirA, sAActive.ID)); err != nil {
+		t.Fatalf("expected active session in storeA to remain, got err=%v", err)
+	}
+	if _, err := os.Stat(sessionFilePathInDir(dirB, sBExpired.ID)); err != nil {
+		t.Fatalf("expected storeB session to remain untouched when storeA flushes, got err=%v", err)
+	}
+}
+
+// TestSessionStoreGetOrCreateExpiresInMemorySession verifies expired in-memory sessions are deleted and replaced on access.
+func TestSessionStoreGetOrCreateExpiresInMemorySession(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions")
+	store := NewSessionStore(dir)
+
+	oldSession, err := store.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	oldID := oldSession.ID
+	oldSession.SetTimeout(1)
+	oldSession.mu.Lock()
+	oldSession.LastAccessed = time.Now().Add(-2 * time.Minute)
+	oldSession.mu.Unlock()
+	if err := oldSession.Save(); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	nextSession, isNew, err := store.GetOrCreateSession(oldID)
+	if err != nil {
+		t.Fatalf("GetOrCreateSession failed: %v", err)
+	}
+	if !isNew {
+		t.Fatalf("expected expired in-memory session to trigger new session creation")
+	}
+	if nextSession.ID == oldID {
+		t.Fatalf("expected a new session ID after expiration")
+	}
+	if _, err := os.Stat(sessionFilePathInDir(dir, oldID)); !os.IsNotExist(err) {
+		t.Fatalf("expected expired session file %s to be deleted, got err=%v", oldID, err)
+	}
+}
+
+// TestSessionStoreCleanStorageDir verifies startup cleanup deletes files, subdirectories, and registry entries.
+func TestSessionStoreCleanStorageDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions")
+	store := NewSessionStore(dir)
+
+	session, err := store.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	if err := session.Save(); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	nestedDir := filepath.Join(dir, "nested")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedDir, "stale.g3ses"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("WriteFile nested failed: %v", err)
+	}
+
+	if err := store.CleanStorageDir(); err != nil {
+		t.Fatalf("CleanStorageDir failed: %v", err)
+	}
+
+	if existing := store.getRegistered(session.ID); existing != nil {
+		t.Fatalf("expected registry to be cleared after CleanStorageDir")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected empty sessions directory after CleanStorageDir, got %d entries", len(entries))
+	}
+}
+
+// TestSessionStoreAutoFlushLifecycle verifies StartAutoFlush periodically sweeps expired registered and orphaned disk sessions.
+func TestSessionStoreAutoFlushLifecycle(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions")
+	store := NewSessionStore(dir)
+
+	registeredExpired, err := store.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession registeredExpired failed: %v", err)
+	}
+	registeredExpired.SetTimeout(1)
+	registeredExpired.mu.Lock()
+	registeredExpired.LastAccessed = time.Now().Add(-2 * time.Minute)
+	registeredExpired.mu.Unlock()
+	if err := registeredExpired.Save(); err != nil {
+		t.Fatalf("Save registeredExpired failed: %v", err)
+	}
+
+	orphanExpired, err := store.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession orphanExpired failed: %v", err)
+	}
+	orphanExpired.SetTimeout(1)
+	orphanExpired.mu.Lock()
+	orphanExpired.LastAccessed = time.Now().Add(-2 * time.Minute)
+	orphanExpired.mu.Unlock()
+	if err := orphanExpired.Save(); err != nil {
+		t.Fatalf("Save orphanExpired failed: %v", err)
+	}
+	store.unregister(orphanExpired.ID)
+
+	active, err := store.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession active failed: %v", err)
+	}
+	active.SetTimeout(30)
+	if err := active.Save(); err != nil {
+		t.Fatalf("Save active failed: %v", err)
+	}
+
+	store.StartAutoFlush(20 * time.Millisecond)
+	t.Cleanup(func() {
+		store.StopAutoFlush()
+		store.StopAutoFlush()
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, err1 := os.Stat(sessionFilePathInDir(dir, registeredExpired.ID))
+		_, err2 := os.Stat(sessionFilePathInDir(dir, orphanExpired.ID))
+		if os.IsNotExist(err1) && os.IsNotExist(err2) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if _, err := os.Stat(sessionFilePathInDir(dir, registeredExpired.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected registered expired session to be removed by auto-flush, got err=%v", err)
+	}
+	if _, err := os.Stat(sessionFilePathInDir(dir, orphanExpired.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected orphaned expired session to be removed by auto-flush, got err=%v", err)
+	}
+	if _, err := os.Stat(sessionFilePathInDir(dir, active.ID)); err != nil {
+		t.Fatalf("expected active session to remain during auto-flush, got err=%v", err)
+	}
+
+	store.StopAutoFlush()
+	store.StopAutoFlush()
+}
+
+// TestSessionDeletedOrAbandonedDoesNotResurrectOnSave verifies Save does not recreate deleted or abandoned sessions.
+func TestSessionDeletedOrAbandonedDoesNotResurrectOnSave(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions")
+	store := NewSessionStore(dir)
+
+	deletedSession, err := store.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession deletedSession failed: %v", err)
+	}
+	if err := deletedSession.Save(); err != nil {
+		t.Fatalf("Save deletedSession failed: %v", err)
+	}
+	if err := deletedSession.Delete(); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	deletedSession.Set("Key", NewApplicationString("value"))
+	if err := deletedSession.Save(); err != nil {
+		t.Fatalf("Save after Delete returned error: %v", err)
+	}
+	if _, err := os.Stat(sessionFilePathInDir(dir, deletedSession.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted session not to be recreated on Save, got err=%v", err)
+	}
+
+	abandonedSession, err := store.CreateSession()
+	if err != nil {
+		t.Fatalf("CreateSession abandonedSession failed: %v", err)
+	}
+	abandonedSession.Abandon()
+	if err := abandonedSession.Save(); err != nil {
+		t.Fatalf("Save after Abandon returned error: %v", err)
+	}
+	if _, err := os.Stat(sessionFilePathInDir(dir, abandonedSession.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected abandoned session not to be written on Save, got err=%v", err)
 	}
 }

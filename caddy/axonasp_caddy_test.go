@@ -1,12 +1,16 @@
 package caddy
 
 import (
+	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
 
 	"g3pix.com.br/axonasp/v2/axonconfig"
 	"g3pix.com.br/axonasp/v2/axonvm"
@@ -315,4 +319,346 @@ func TestCleanupReleasesRuntimeResources(t *testing.T) {
 	if err := site.Cleanup(); err != nil {
 		t.Fatalf("second cleanup: %v", err)
 	}
+}
+
+func writeTestAxonASPConfig(t *testing.T, dir string, cleanOnStartup bool, flushIntervalSeconds int) string {
+	t.Helper()
+	configPath := filepath.Join(dir, "axonasp.toml")
+	content := "[global]\n"
+	if cleanOnStartup {
+		content += "clean_sessions_on_startup = true\n"
+	} else {
+		content += "clean_sessions_on_startup = false\n"
+	}
+	content += "session_flush_interval_seconds = " + strconvItoa(flushIntervalSeconds) + "\n\n[g3axonlive]\ng3axonlive_active = false\n"
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write test config: %v", err)
+	}
+	return configPath
+}
+
+func strconvItoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func writeTestSessionFile(t *testing.T, path string, sessionID string, lastAccessed time.Time, timeoutMinutes int16) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir session dir: %v", err)
+	}
+	var header [55]byte
+	copy(header[0:6], "G3SES\x00")
+	header[6] = 1
+	copy(header[7:31], sessionID)
+	binary.LittleEndian.PutUint64(header[31:39], uint64(lastAccessed.Unix()))
+	binary.LittleEndian.PutUint64(header[39:47], uint64(lastAccessed.Unix()))
+	binary.LittleEndian.PutUint16(header[47:49], uint16(timeoutMinutes))
+	binary.LittleEndian.PutUint16(header[49:51], 1033)
+	binary.LittleEndian.PutUint32(header[51:55], 65001)
+
+	// Minimal empty Data and StaticObjects blocks: 0x1E + uint32(4) + uint32(0) each.
+	var payload [55 + 18]byte
+	copy(payload[:55], header[:])
+	payload[55] = 0x1E
+	binary.LittleEndian.PutUint32(payload[56:60], 4)
+	payload[64] = 0x1E
+	binary.LittleEndian.PutUint32(payload[65:69], 4)
+
+	if err := os.WriteFile(path, payload[:], 0o600); err != nil {
+		t.Fatalf("write test session file: %v", err)
+	}
+}
+
+func waitForFileExists(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for file %s to exist", path)
+}
+
+func waitForFileRemoved(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for file %s to be removed", path)
+}
+
+func sessionCookieValue(rec *httptest.ResponseRecorder) string {
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "ASPSESSIONID" {
+			return c.Value
+		}
+	}
+	return ""
+}
+
+// TestProvisionCleansSessionsOnStartupWhenConfigured verifies clean_sessions_on_startup removes stale site sessions.
+func TestProvisionCleansSessionsOnStartupWhenConfigured(t *testing.T) {
+	t.Setenv("CADDY_DATA_DIR", t.TempDir())
+	t.Cleanup(func() { axonconfig.SetCustomConfigPath("") })
+
+	siteRoot := t.TempDir()
+	globalASA := filepath.Join(siteRoot, "global.asa")
+	if err := os.WriteFile(globalASA, []byte(""), 0o644); err != nil {
+		t.Fatalf("write global.asa: %v", err)
+	}
+	configPath := writeTestAxonASPConfig(t, t.TempDir(), true, 60)
+
+	sessionsDir := filepath.Join(caddyNativeTempDir(), "axonasp", "site_startup_clean", "sessions")
+	staleFile := filepath.Join(sessionsDir, "STALESESSION123456789012.g3ses")
+	writeTestSessionFile(t, staleFile, "STALESESSION123456789012", time.Now(), 20)
+
+	site := &AxonASP{
+		SiteName:      "site_startup_clean",
+		ConfigFile:    configPath,
+		GlobalAsaPath: globalASA,
+	}
+	if err := site.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("Provision failed: %v", err)
+	}
+	t.Cleanup(func() { _ = site.Cleanup() })
+
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale session file to be deleted on startup, got err=%v", err)
+	}
+}
+
+// TestProvisionPreservesActiveAndCleansExpiredWhenStartupCleanDisabled verifies startup preserves active sessions and sweeps expired ones.
+func TestProvisionPreservesActiveAndCleansExpiredWhenStartupCleanDisabled(t *testing.T) {
+	t.Setenv("CADDY_DATA_DIR", t.TempDir())
+	t.Cleanup(func() { axonconfig.SetCustomConfigPath("") })
+
+	siteRoot := t.TempDir()
+	globalASA := filepath.Join(siteRoot, "global.asa")
+	if err := os.WriteFile(globalASA, []byte(""), 0o644); err != nil {
+		t.Fatalf("write global.asa: %v", err)
+	}
+	configPath := writeTestAxonASPConfig(t, t.TempDir(), false, 60)
+
+	sessionsDir := filepath.Join(caddyNativeTempDir(), "axonasp", "site_preserve_active", "sessions")
+	expiredFile := filepath.Join(sessionsDir, "EXPIREDSESS1234567890123.g3ses")
+	activeFile := filepath.Join(sessionsDir, "ACTIVESESS12345678901234.g3ses")
+	writeTestSessionFile(t, expiredFile, "EXPIREDSESS1234567890123", time.Now().Add(-2*time.Minute), 1)
+	writeTestSessionFile(t, activeFile, "ACTIVESESS12345678901234", time.Now(), 30)
+
+	site := &AxonASP{
+		SiteName:      "site_preserve_active",
+		ConfigFile:    configPath,
+		GlobalAsaPath: globalASA,
+	}
+	if err := site.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("Provision failed: %v", err)
+	}
+	t.Cleanup(func() { _ = site.Cleanup() })
+
+	if _, err := os.Stat(expiredFile); !os.IsNotExist(err) {
+		t.Fatalf("expected expired session file to be cleaned on startup, got err=%v", err)
+	}
+	if _, err := os.Stat(activeFile); err != nil {
+		t.Fatalf("expected active session file to remain when clean_sessions_on_startup=false, got err=%v", err)
+	}
+}
+
+// TestMultiSiteSessionIsolationAndScriptTimeoutCleanup verifies per-site session directories, script-set Session.Timeout persistence, and periodic cleanup isolation.
+func TestMultiSiteSessionIsolationAndScriptTimeoutCleanup(t *testing.T) {
+	t.Setenv("CADDY_DATA_DIR", t.TempDir())
+	t.Cleanup(func() { axonconfig.SetCustomConfigPath("") })
+
+	configPath := writeTestAxonASPConfig(t, t.TempDir(), true, 1)
+
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	_ = os.WriteFile(filepath.Join(rootA, "global.asa"), []byte(""), 0o644)
+	_ = os.WriteFile(filepath.Join(rootB, "global.asa"), []byte(""), 0o644)
+	_ = os.WriteFile(filepath.Join(rootA, "set.asp"), []byte("<% Session.Timeout = 1 : Session(\"site\") = \"A\" : Response.Write \"A\" %>"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootB, "set.asp"), []byte("<% Session.Timeout = 30 : Session(\"site\") = \"B\" : Response.Write \"B\" %>"), 0o644)
+
+	siteA := &AxonASP{
+		SiteName:      "site_a",
+		ConfigFile:    configPath,
+		GlobalAsaPath: filepath.Join(rootA, "global.asa"),
+	}
+	if err := siteA.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("siteA Provision failed: %v", err)
+	}
+	t.Cleanup(func() { _ = siteA.Cleanup() })
+
+	siteB := &AxonASP{
+		SiteName:      "site_b",
+		ConfigFile:    configPath,
+		GlobalAsaPath: filepath.Join(rootB, "global.asa"),
+	}
+	if err := siteB.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("siteB Provision failed: %v", err)
+	}
+	t.Cleanup(func() { _ = siteB.Cleanup() })
+
+	next := caddyhttpHandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.WriteHeader(http.StatusNotFound)
+		return nil
+	})
+
+	reqA := httptest.NewRequest("GET", "http://sitea.local/set.asp", nil)
+	recA := httptest.NewRecorder()
+	if err := siteA.ServeHTTP(recA, reqA, next); err != nil {
+		t.Fatalf("siteA ServeHTTP failed: %v", err)
+	}
+	if recA.Code != http.StatusOK || recA.Body.String() != "A" {
+		t.Fatalf("unexpected siteA response: code=%d body=%q", recA.Code, recA.Body.String())
+	}
+	idA := sessionCookieValue(recA)
+	if idA == "" {
+		t.Fatalf("expected ASPSESSIONID cookie from siteA")
+	}
+
+	reqB := httptest.NewRequest("GET", "http://siteb.local/set.asp", nil)
+	recB := httptest.NewRecorder()
+	if err := siteB.ServeHTTP(recB, reqB, next); err != nil {
+		t.Fatalf("siteB ServeHTTP failed: %v", err)
+	}
+	if recB.Code != http.StatusOK || recB.Body.String() != "B" {
+		t.Fatalf("unexpected siteB response: code=%d body=%q", recB.Code, recB.Body.String())
+	}
+	idB := sessionCookieValue(recB)
+	if idB == "" {
+		t.Fatalf("expected ASPSESSIONID cookie from siteB")
+	}
+
+	sessionsDirA := filepath.Join(caddyNativeTempDir(), "axonasp", "site_a", "sessions")
+	sessionsDirB := filepath.Join(caddyNativeTempDir(), "axonasp", "site_b", "sessions")
+	fileA := filepath.Join(sessionsDirA, idA+".g3ses")
+	fileB := filepath.Join(sessionsDirB, idB+".g3ses")
+
+	waitForFileExists(t, fileA, 2*time.Second)
+	waitForFileExists(t, fileB, 2*time.Second)
+
+	// Verify script-defined Session.Timeout = 1 was persisted in site_a's binary session header.
+	rawA, err := os.ReadFile(fileA)
+	if err != nil || len(rawA) < 49 {
+		t.Fatalf("failed reading siteA session file: err=%v len=%d", err, len(rawA))
+	}
+	if gotTimeout := int16(binary.LittleEndian.Uint16(rawA[47:49])); gotTimeout != 1 {
+		t.Fatalf("expected persisted Session.Timeout=1 in siteA, got %d", gotTimeout)
+	}
+
+	// Drop an expired script-timeout session into site_a and verify the live 1s sweeper cleans it without touching site_b.
+	expiredInA := filepath.Join(sessionsDirA, "EXPIREDSCRIPT12345678901.g3ses")
+	writeTestSessionFile(t, expiredInA, "EXPIREDSCRIPT12345678901", time.Now().Add(-2*time.Minute), 1)
+	waitForFileRemoved(t, expiredInA, 4*time.Second)
+
+	if _, err := os.Stat(fileB); err != nil {
+		t.Fatalf("expected site_b active session to remain after site_a sweep, got err=%v", err)
+	}
+
+	// Unload siteA and verify siteB remains fully operational.
+	if err := siteA.Cleanup(); err != nil {
+		t.Fatalf("siteA Cleanup failed: %v", err)
+	}
+
+	reqB2 := httptest.NewRequest("GET", "http://siteb.local/set.asp", nil)
+	reqB2.AddCookie(&http.Cookie{Name: "ASPSESSIONID", Value: idB})
+	recB2 := httptest.NewRecorder()
+	if err := siteB.ServeHTTP(recB2, reqB2, next); err != nil {
+		t.Fatalf("siteB second ServeHTTP after siteA Cleanup failed: %v", err)
+	}
+	if recB2.Code != http.StatusOK || recB2.Body.String() != "B" {
+		t.Fatalf("unexpected siteB second response: code=%d body=%q", recB2.Code, recB2.Body.String())
+	}
+}
+
+// TestCaddySessionAbandonDeletesFromSiteDir verifies Session.Abandon deletes the abandoned file from the site's sessions folder.
+func TestCaddySessionAbandonDeletesFromSiteDir(t *testing.T) {
+	t.Setenv("CADDY_DATA_DIR", t.TempDir())
+	t.Cleanup(func() { axonconfig.SetCustomConfigPath("") })
+
+	configPath := writeTestAxonASPConfig(t, t.TempDir(), true, 60)
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "global.asa"), []byte(""), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "login.asp"), []byte("<% Session(\"user\") = \"alice\" : Response.Write \"ok\" %>"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "logout.asp"), []byte("<% Session.Abandon : Response.Write \"bye\" %>"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "check.asp"), []byte("<% Response.Write \"user=\" & Session(\"user\") %>"), 0o644)
+
+	site := &AxonASP{
+		SiteName:      "site_abandon",
+		ConfigFile:    configPath,
+		GlobalAsaPath: filepath.Join(root, "global.asa"),
+	}
+	if err := site.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("Provision failed: %v", err)
+	}
+	t.Cleanup(func() { _ = site.Cleanup() })
+
+	next := caddyhttpHandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.WriteHeader(http.StatusNotFound)
+		return nil
+	})
+
+	req1 := httptest.NewRequest("GET", "http://abandon.local/login.asp", nil)
+	rec1 := httptest.NewRecorder()
+	if err := site.ServeHTTP(rec1, req1, next); err != nil {
+		t.Fatalf("login ServeHTTP failed: %v", err)
+	}
+	oldID := sessionCookieValue(rec1)
+	if oldID == "" {
+		t.Fatalf("expected ASPSESSIONID cookie on login")
+	}
+
+	sessionsDir := filepath.Join(caddyNativeTempDir(), "axonasp", "site_abandon", "sessions")
+	oldFile := filepath.Join(sessionsDir, oldID+".g3ses")
+	waitForFileExists(t, oldFile, 2*time.Second)
+
+	req2 := httptest.NewRequest("GET", "http://abandon.local/logout.asp", nil)
+	req2.AddCookie(&http.Cookie{Name: "ASPSESSIONID", Value: oldID})
+	rec2 := httptest.NewRecorder()
+	if err := site.ServeHTTP(rec2, req2, next); err != nil {
+		t.Fatalf("logout ServeHTTP failed: %v", err)
+	}
+	if rec2.Code != http.StatusOK || rec2.Body.String() != "bye" {
+		t.Fatalf("unexpected logout response: code=%d body=%q", rec2.Code, rec2.Body.String())
+	}
+
+	waitForFileRemoved(t, oldFile, 2*time.Second)
+
+	req3 := httptest.NewRequest("GET", "http://abandon.local/check.asp", nil)
+	req3.AddCookie(&http.Cookie{Name: "ASPSESSIONID", Value: oldID})
+	rec3 := httptest.NewRecorder()
+	if err := site.ServeHTTP(rec3, req3, next); err != nil {
+		t.Fatalf("check ServeHTTP failed: %v", err)
+	}
+	if rec3.Code != http.StatusOK || rec3.Body.String() != "user=" {
+		t.Fatalf("expected cleared session after abandon, got code=%d body=%q", rec3.Code, rec3.Body.String())
+	}
+	newID := sessionCookieValue(rec3)
+	if newID == "" || newID == oldID {
+		t.Fatalf("expected new ASPSESSIONID cookie on follow-up request after abandon, old=%q new=%q", oldID, newID)
+	}
+	waitForFileExists(t, filepath.Join(sessionsDir, newID+".g3ses"), 2*time.Second)
 }

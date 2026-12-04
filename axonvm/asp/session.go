@@ -59,6 +59,9 @@ type Session struct {
 	version   uint64
 
 	lastSavedVersion uint64
+	storageDir       string
+	store            *SessionStore
+	deleted          bool
 }
 
 // sessionWriteQueue is a buffered channel for asynchronous session persistence.
@@ -102,16 +105,90 @@ func defaultSessionStorageDir() string {
 	return filepath.Join(resolveConfiguredTempDir(), "session")
 }
 
-var sessionStorageDir = defaultSessionStorageDir()
+// SessionStore manages session instances, persistence, and expiration cleanup for a single storage directory.
+type SessionStore struct {
+	mu         sync.RWMutex
+	storageDir string
+	registry   map[string]*Session
 
-var (
-	sessionRegistryMu sync.RWMutex
-	sessionRegistry   = make(map[string]*Session)
+	autoFlushMu   sync.Mutex
+	autoFlushStop chan struct{}
+	autoFlushDone chan struct{}
+}
 
-	sessionAutoFlushMu   sync.Mutex
-	sessionAutoFlushStop chan struct{}
-	sessionAutoFlushDone chan struct{}
-)
+// NewSessionStore creates a SessionStore bound to storageDir (or the default session directory when empty).
+func NewSessionStore(storageDir string) *SessionStore {
+	trimmed := strings.TrimSpace(storageDir)
+	if trimmed == "" {
+		trimmed = defaultSessionStorageDir()
+	} else {
+		trimmed = filepath.Clean(trimmed)
+	}
+	return &SessionStore{
+		storageDir: trimmed,
+		registry:   make(map[string]*Session),
+	}
+}
+
+// StorageDir returns the directory where this store persists session files.
+func (st *SessionStore) StorageDir() string {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.storageDir
+}
+
+// SetStorageDir updates the directory where this store persists session files.
+func (st *SessionStore) SetStorageDir(path string) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		trimmed = defaultSessionStorageDir()
+	} else {
+		trimmed = filepath.Clean(trimmed)
+	}
+	st.mu.Lock()
+	st.storageDir = trimmed
+	st.mu.Unlock()
+}
+
+// CleanStorageDir clears all registered in-memory sessions and deletes all files and subdirectories in the store directory.
+func (st *SessionStore) CleanStorageDir() error {
+	st.mu.Lock()
+	dir := st.storageDir
+	for _, session := range st.registry {
+		if session != nil {
+			session.mu.Lock()
+			session.deleted = true
+			session.mu.Unlock()
+		}
+	}
+	st.registry = make(map[string]*Session)
+	st.mu.Unlock()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+
+	var firstErr error
+	for _, entry := range entries {
+		targetPath := filepath.Join(dir, entry.Name())
+		var removeErr error
+		if entry.IsDir() {
+			removeErr = os.RemoveAll(targetPath)
+		} else {
+			removeErr = os.Remove(targetPath)
+		}
+		if removeErr != nil && !os.IsNotExist(removeErr) && firstErr == nil {
+			firstErr = removeErr
+		}
+	}
+	return firstErr
+}
+
+var defaultSessionStore = NewSessionStore(defaultSessionStorageDir())
 
 // sessionBufferPool reduces allocations during session serialization.
 var sessionBufferPool = sync.Pool{
@@ -411,11 +488,7 @@ func (s *Session) IsAbandoned() bool {
 
 // IsExpired reports whether session timeout elapsed since last access.
 func (s *Session) IsExpired() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	timeout := time.Duration(s.GetTimeout()) * time.Minute
-	return time.Since(s.LastAccessed) > timeout
+	return s.isExpiredAt(time.Now())
 }
 
 // Touch updates the LastAccessed timestamp.
@@ -437,11 +510,13 @@ func (s *Session) IsDirty() bool {
 func (s *Session) SaveIfDirty() error {
 	s.mu.RLock()
 	dirty := s.dirty
+	abandoned := s.abandoned
+	deleted := s.deleted
 	version := s.version
 	lastSaved := s.lastSavedVersion
 	s.mu.RUnlock()
 
-	if !dirty || version <= lastSaved {
+	if abandoned || deleted || !dirty || version <= lastSaved {
 		return nil
 	}
 	return s.Save()
@@ -451,11 +526,13 @@ func (s *Session) SaveIfDirty() error {
 func (s *Session) QueueSaveIfDirty() bool {
 	s.mu.RLock()
 	dirty := s.dirty
+	abandoned := s.abandoned
+	deleted := s.deleted
 	version := s.version
 	lastSaved := s.lastSavedVersion
 	s.mu.RUnlock()
 
-	if !dirty || version <= lastSaved {
+	if abandoned || deleted || !dirty || version <= lastSaved {
 		return false
 	}
 
@@ -482,11 +559,18 @@ func (s *Session) QueueSaveIfDirty() bool {
 // - Data Block 1: session.data map
 // - Data Block 2: session.staticObjects map
 func (s *Session) Save() error {
+	buf := sessionBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer sessionBufferPool.Put(buf)
+
 	s.mu.RLock()
+	if s.abandoned || s.deleted {
+		s.mu.RUnlock()
+		return nil
+	}
 	version := s.version
 	id := s.ID
-	data := s.data
-	static := s.staticObjects
+	dir := resolveSessionStorageDir(s.storageDir, s.store)
 	lcid := uint16(s.LCID)
 	codePage := uint32(s.CodePage)
 	timeout := int16(s.Timeout)
@@ -502,15 +586,6 @@ func (s *Session) Save() error {
 	if timeout == 0 {
 		timeout = defaultSessionTimeoutMinutes
 	}
-	s.mu.RUnlock()
-
-	if err := os.MkdirAll(sessionStorageDir, 0o755); err != nil {
-		return err
-	}
-
-	buf := sessionBufferPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	defer sessionBufferPool.Put(buf)
 
 	// Magic + Version + ID + Created + Accessed + Timeout + LCID + CodePage
 	// 6 + 1 + 24 + 8 + 8 + 2 + 2 + 4 = 55 bytes
@@ -529,7 +604,7 @@ func (s *Session) Save() error {
 	buf.WriteByte(0x1E)
 	dataBuf := sessionBufferPool.Get().(*bytes.Buffer)
 	dataBuf.Reset()
-	serializeApplicationMap(dataBuf, data)
+	serializeApplicationMap(dataBuf, s.data)
 	writeUint32(buf, uint32(dataBuf.Len()))
 	buf.Write(dataBuf.Bytes())
 	sessionBufferPool.Put(dataBuf)
@@ -538,17 +613,22 @@ func (s *Session) Save() error {
 	buf.WriteByte(0x1E)
 	staticBuf := sessionBufferPool.Get().(*bytes.Buffer)
 	staticBuf.Reset()
-	serializeApplicationMap(staticBuf, static)
+	serializeApplicationMap(staticBuf, s.staticObjects)
 	writeUint32(buf, uint32(staticBuf.Len()))
 	buf.Write(staticBuf.Bytes())
 	sessionBufferPool.Put(staticBuf)
+	s.mu.RUnlock()
 
-	if err := os.WriteFile(sessionFilePath(id), buf.Bytes(), 0o600); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+
+	if err := os.WriteFile(sessionFilePathInDir(dir, id), buf.Bytes(), 0o600); err != nil {
 		return err
 	}
 
 	s.mu.Lock()
-	if s.version == version {
+	if s.version == version && !s.deleted {
 		s.dirty = false
 		s.lastSavedVersion = version
 	}
@@ -556,19 +636,35 @@ func (s *Session) Save() error {
 	return nil
 }
 
-// Delete removes persisted session from disk.
+// Delete removes persisted session from disk and unregisters it from its store.
 func (s *Session) Delete() error {
-	err := os.Remove(sessionFilePath(s.ID))
+	s.mu.Lock()
+	s.deleted = true
+	id := s.ID
+	storageDir := s.storageDir
+	store := s.store
+	s.mu.Unlock()
+
+	dir := resolveSessionStorageDir(storageDir, store)
+	err := os.Remove(sessionFilePathInDir(dir, id))
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	unregisterSession(s.ID)
+	if store != nil {
+		store.unregister(id)
+	} else {
+		defaultSessionStore.unregister(id)
+	}
 	return nil
 }
 
-// LoadSession loads a persisted binary session by ID.
-func LoadSession(sessionID string) (*Session, bool, error) {
-	data, err := os.ReadFile(sessionFilePath(sessionID))
+// LoadSession loads a persisted binary session by ID from this store's storage directory.
+func (st *SessionStore) LoadSession(sessionID string) (*Session, bool, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, false, nil
+	}
+	dir := st.StorageDir()
+	data, err := os.ReadFile(sessionFilePathInDir(dir, sessionID))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
@@ -592,6 +688,8 @@ func LoadSession(sessionID string) (*Session, bool, error) {
 	codePage := int(binary.LittleEndian.Uint32(data[51:55]))
 
 	s := NewSessionWithID(sessionID)
+	s.storageDir = dir
+	s.store = st
 	s.CreatedAt = time.Unix(createdAt, 0)
 	s.LastAccessed = time.Unix(lastAccessed, 0)
 	s.Timeout = int(timeout)
@@ -626,93 +724,134 @@ func LoadSession(sessionID string) (*Session, bool, error) {
 	return s, true, nil
 }
 
-// CreateSession creates a brand-new session and persists it asynchronously.
-func CreateSession() (*Session, error) {
-	session := NewSessionWithID(newSessionID())
-	session.mu.Lock()
-	session.markDirtyLocked()
-	session.mu.Unlock()
-	return registerSession(session), nil
+// LoadSession loads a persisted binary session by ID from the default session store.
+func LoadSession(sessionID string) (*Session, bool, error) {
+	return defaultSessionStore.LoadSession(sessionID)
 }
 
-// GetOrCreateSession loads an existing session or creates a new one.
-func GetOrCreateSession(sessionID string) (*Session, bool, error) {
+// CreateSession creates a brand-new session inside this store and marks it for persistence.
+func (st *SessionStore) CreateSession() (*Session, error) {
+	session := NewSessionWithID(newSessionID())
+	session.mu.Lock()
+	session.storageDir = st.StorageDir()
+	session.store = st
+	session.markDirtyLocked()
+	session.mu.Unlock()
+	return st.register(session), nil
+}
+
+// CreateSession creates a brand-new session in the default store and persists it asynchronously.
+func CreateSession() (*Session, error) {
+	return defaultSessionStore.CreateSession()
+}
+
+// GetOrCreateSession loads an existing active session or creates a new one in this store.
+func (st *SessionStore) GetOrCreateSession(sessionID string) (*Session, bool, error) {
 	normalizedID := strings.TrimSpace(sessionID)
 	if normalizedID != "" {
-		if existing := getRegisteredSession(normalizedID); existing != nil {
+		if existing := st.getRegistered(normalizedID); existing != nil {
+			if existing.IsAbandoned() || existing.IsExpired() {
+				_ = existing.Delete()
+				session, err := st.CreateSession()
+				if err != nil {
+					return nil, false, err
+				}
+				return session, true, nil
+			}
 			existing.Touch()
 			return existing, false, nil
 		}
-	}
 
-	if sessionID != "" {
-		session, found, err := LoadSession(sessionID)
+		session, found, err := st.LoadSession(normalizedID)
 		if err != nil {
 			return nil, false, err
 		}
 		if found {
-			return registerSession(session), false, nil
+			return st.register(session), false, nil
 		}
 	}
 
-	session, err := CreateSession()
+	session, err := st.CreateSession()
 	if err != nil {
 		return nil, false, err
 	}
 	return session, true, nil
 }
 
-func getRegisteredSession(sessionID string) *Session {
+// GetOrCreateSession loads an existing session or creates a new one in the default session store.
+func GetOrCreateSession(sessionID string) (*Session, bool, error) {
+	return defaultSessionStore.GetOrCreateSession(sessionID)
+}
+
+func (st *SessionStore) getRegistered(sessionID string) *Session {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil
 	}
-	sessionRegistryMu.RLock()
-	defer sessionRegistryMu.RUnlock()
-	return sessionRegistry[sessionID]
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.registry[sessionID]
 }
 
-func registerSession(session *Session) *Session {
+func (st *SessionStore) register(session *Session) *Session {
 	if session == nil || strings.TrimSpace(session.ID) == "" {
 		return session
 	}
-	sessionRegistryMu.Lock()
-	defer sessionRegistryMu.Unlock()
-	if existing := sessionRegistry[session.ID]; existing != nil {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if existing := st.registry[session.ID]; existing != nil {
 		return existing
 	}
-	sessionRegistry[session.ID] = session
+	st.registry[session.ID] = session
 	return session
 }
 
-func unregisterSession(sessionID string) {
+func (st *SessionStore) unregister(sessionID string) {
 	if strings.TrimSpace(sessionID) == "" {
 		return
 	}
-	sessionRegistryMu.Lock()
-	defer sessionRegistryMu.Unlock()
-	delete(sessionRegistry, sessionID)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	delete(st.registry, sessionID)
 }
 
-// StartSessionAutoFlush starts a background flusher for dirty sessions.
-func StartSessionAutoFlush(interval time.Duration) {
+func (st *SessionStore) resetRegistry() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.registry = make(map[string]*Session)
+}
+
+func getRegisteredSession(sessionID string) *Session {
+	return defaultSessionStore.getRegistered(sessionID)
+}
+
+func registerSession(session *Session) *Session {
+	return defaultSessionStore.register(session)
+}
+
+func unregisterSession(sessionID string) {
+	defaultSessionStore.unregister(sessionID)
+}
+
+// StartAutoFlush starts a background flusher for dirty and expired sessions in this store.
+func (st *SessionStore) StartAutoFlush(interval time.Duration) {
 	if interval <= 0 {
 		return
 	}
 
-	sessionAutoFlushMu.Lock()
-	defer sessionAutoFlushMu.Unlock()
+	st.autoFlushMu.Lock()
+	defer st.autoFlushMu.Unlock()
 
-	if sessionAutoFlushStop != nil {
-		close(sessionAutoFlushStop)
-		if sessionAutoFlushDone != nil {
-			<-sessionAutoFlushDone
+	if st.autoFlushStop != nil {
+		close(st.autoFlushStop)
+		if st.autoFlushDone != nil {
+			<-st.autoFlushDone
 		}
 	}
 
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	sessionAutoFlushStop = stop
-	sessionAutoFlushDone = done
+	st.autoFlushStop = stop
+	st.autoFlushDone = done
 
 	go func(stopCh <-chan struct{}, doneCh chan<- struct{}) {
 		defer close(doneCh)
@@ -722,23 +861,23 @@ func StartSessionAutoFlush(interval time.Duration) {
 		for {
 			select {
 			case <-ticker.C:
-				_ = FlushRegisteredSessions(false)
+				_ = st.FlushRegisteredSessions(false)
 			case <-stopCh:
-				_ = FlushRegisteredSessions(true)
+				_ = st.FlushRegisteredSessions(true)
 				return
 			}
 		}
 	}(stop, done)
 }
 
-// StopSessionAutoFlush stops the background flusher and flushes pending dirty sessions.
-func StopSessionAutoFlush() {
-	sessionAutoFlushMu.Lock()
-	stop := sessionAutoFlushStop
-	done := sessionAutoFlushDone
-	sessionAutoFlushStop = nil
-	sessionAutoFlushDone = nil
-	sessionAutoFlushMu.Unlock()
+// StopAutoFlush stops the background flusher and flushes pending dirty sessions in this store.
+func (st *SessionStore) StopAutoFlush() {
+	st.autoFlushMu.Lock()
+	stop := st.autoFlushStop
+	done := st.autoFlushDone
+	st.autoFlushStop = nil
+	st.autoFlushDone = nil
+	st.autoFlushMu.Unlock()
 
 	if stop != nil {
 		close(stop)
@@ -748,18 +887,29 @@ func StopSessionAutoFlush() {
 	}
 }
 
-// FlushRegisteredSessions persists registered sessions.
-func FlushRegisteredSessions(force bool) error {
-	sessionRegistryMu.RLock()
-	sessions := make([]*Session, 0, len(sessionRegistry))
-	registeredIDs := make(map[string]struct{}, len(sessionRegistry))
-	for _, session := range sessionRegistry {
+// StartSessionAutoFlush starts a background flusher for dirty sessions in the default store.
+func StartSessionAutoFlush(interval time.Duration) {
+	defaultSessionStore.StartAutoFlush(interval)
+}
+
+// StopSessionAutoFlush stops the background flusher and flushes pending dirty sessions in the default store.
+func StopSessionAutoFlush() {
+	defaultSessionStore.StopAutoFlush()
+}
+
+// FlushRegisteredSessions persists active registered sessions and cleans expired sessions in this store.
+func (st *SessionStore) FlushRegisteredSessions(force bool) error {
+	st.mu.RLock()
+	dir := st.storageDir
+	sessions := make([]*Session, 0, len(st.registry))
+	registeredIDs := make(map[string]struct{}, len(st.registry))
+	for _, session := range st.registry {
 		sessions = append(sessions, session)
 		if session != nil {
 			registeredIDs[session.ID] = struct{}{}
 		}
 	}
-	sessionRegistryMu.RUnlock()
+	st.mu.RUnlock()
 
 	var firstErr error
 	now := time.Now()
@@ -787,16 +937,21 @@ func FlushRegisteredSessions(force bool) error {
 		}
 	}
 
-	if err := cleanupExpiredSessionFilesOnDisk(now, registeredIDs); err != nil && firstErr == nil {
+	if err := cleanupExpiredSessionFilesOnDiskInDir(dir, now, registeredIDs); err != nil && firstErr == nil {
 		firstErr = err
 	}
 
 	return firstErr
 }
 
-// cleanupExpiredSessionFilesOnDisk removes expired persisted sessions that are not registered in memory.
-func cleanupExpiredSessionFilesOnDisk(now time.Time, registeredIDs map[string]struct{}) error {
-	entries, err := os.ReadDir(sessionStorageDir)
+// FlushRegisteredSessions persists registered sessions in the default store.
+func FlushRegisteredSessions(force bool) error {
+	return defaultSessionStore.FlushRegisteredSessions(force)
+}
+
+// cleanupExpiredSessionFilesOnDiskInDir removes expired persisted sessions in dir that are not registered in memory.
+func cleanupExpiredSessionFilesOnDiskInDir(dir string, now time.Time, registeredIDs map[string]struct{}) error {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -819,7 +974,7 @@ func cleanupExpiredSessionFilesOnDisk(now time.Time, registeredIDs map[string]st
 			continue
 		}
 
-		path := filepath.Join(sessionStorageDir, name)
+		path := filepath.Join(dir, name)
 		expired, checkErr := persistedSessionFileExpired(path, now)
 		if checkErr != nil {
 			if firstErr == nil {
@@ -874,13 +1029,9 @@ func persistedSessionFileExpired(path string, now time.Time) (bool, error) {
 	return now.Sub(lastAccessed) > time.Duration(timeoutMinutes)*time.Minute, nil
 }
 
-// SetSessionStorageDir changes session persistence directory.
+// SetSessionStorageDir changes session persistence directory on the default store.
 func SetSessionStorageDir(path string) {
-	if strings.TrimSpace(path) == "" {
-		sessionStorageDir = defaultSessionStorageDir()
-		return
-	}
-	sessionStorageDir = path
+	defaultSessionStore.SetStorageDir(path)
 }
 
 // numericSessionID converts session ID string to positive numeric ID.
@@ -919,11 +1070,27 @@ func newSessionID() string {
 	return string(result)
 }
 
-// sessionFilePath builds the absolute session binary file path.
-func sessionFilePath(sessionID string) string {
+// resolveSessionStorageDir returns the explicit session directory, its owning store's directory, or the default store's directory.
+func resolveSessionStorageDir(storageDir string, store *SessionStore) string {
+	if strings.TrimSpace(storageDir) != "" {
+		return storageDir
+	}
+	if store != nil {
+		return store.StorageDir()
+	}
+	return defaultSessionStore.StorageDir()
+}
+
+// sessionFilePathInDir builds the session binary file path inside dir.
+func sessionFilePathInDir(dir, sessionID string) string {
 	safeID := strings.ReplaceAll(sessionID, "/", "_")
 	safeID = strings.ReplaceAll(safeID, "\\", "_")
-	return filepath.Join(sessionStorageDir, safeID+".g3ses")
+	return filepath.Join(dir, safeID+".g3ses")
+}
+
+// sessionFilePath builds the absolute session binary file path in the default store.
+func sessionFilePath(sessionID string) string {
+	return sessionFilePathInDir(defaultSessionStore.StorageDir(), sessionID)
 }
 
 // touchLocked updates LastAccessed and assumes write lock is already held.

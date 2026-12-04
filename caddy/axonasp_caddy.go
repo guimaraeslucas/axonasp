@@ -45,6 +45,15 @@ func init() {
 	_ = mime.AddExtensionType(".svg", "image/svg+xml")
 }
 
+// siteSessionRegistry holds per-site isolated SessionStore instances behind a pointer
+// so the AxonASP Caddy module struct remains safely copyable during registration.
+type siteSessionRegistry struct {
+	mu     sync.RWMutex
+	stores map[string]*asp.SessionStore
+}
+
+var sessionRegistryInitMu sync.Mutex
+
 // AxonASP implements a Caddy HTTP handler for the AxonASP runtime.
 type AxonASP struct {
 	SiteName      string `json:"site_name,omitempty"`
@@ -57,7 +66,11 @@ type AxonASP struct {
 	application *asp.Application
 	config      *viper.Viper
 
-	resolvedConfigPath string
+	resolvedConfigPath      string
+	cleanSessionsOnStartup  bool
+	sessionAutoFlushSeconds int
+
+	sessionStores *siteSessionRegistry
 }
 
 // Version is the AxonASP Caddy module version. Build scripts may stamp it with
@@ -77,6 +90,8 @@ const (
 	caddyCoreModulePath = "github.com/caddyserver/caddy/v2"
 	// shortRevisionLength is the number of commit characters kept in a version.
 	shortRevisionLength = 7
+	// defaultSessionAutoFlushSeconds matches the standalone server auto-flush fallback interval.
+	defaultSessionAutoFlushSeconds = 15
 )
 
 // resolveRuntimeVersion returns the version reported by AxVersion() and by the
@@ -292,10 +307,8 @@ func (a *AxonASP) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("failed to normalize axfunctions resource paths: %w", normalizeErr)
 	}
 
-	v := viper.New()
-	v.SetConfigType("toml")
-	v.SetConfigFile(configPath)
-	if err := v.ReadInConfig(); err != nil {
+	v, err := axonconfig.NewViperFromFile(configPath)
+	if err != nil {
 		return fmt.Errorf("failed to read config file %q: %w", configPath, err)
 	}
 
@@ -303,10 +316,17 @@ func (a *AxonASP) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("failed to normalize local config resource paths: %w", normalizeErr)
 	}
 	a.config = v
-	a.logger.Info("Loaded AxonASP config for Caddy", zap.String("path", configPath), zap.String("version", runtimeVersion))
+	a.cleanSessionsOnStartup = a.resolveCleanSessionsOnStartup()
+	a.sessionAutoFlushSeconds = a.resolveSessionAutoFlushSeconds()
+	a.logger.Info("Loaded AxonASP config for Caddy",
+		zap.String("path", configPath),
+		zap.String("version", runtimeVersion),
+		zap.Bool("clean_sessions_on_startup", a.cleanSessionsOnStartup),
+		zap.Int("session_flush_interval_seconds", a.sessionAutoFlushSeconds),
+	)
 
 	siteTemp := a.resolveSiteTempDir(nil)
-	a.setupSiteTempDir(siteTemp)
+	siteSessionStore := a.ensureSiteSessionStore(siteTemp)
 	a.logger.Info("Provision: Intercepted AxonASP TempDir to Caddy native temp storage", zap.String("path", siteTemp))
 
 	// Verify logo path exists if configured
@@ -344,10 +364,13 @@ func (a *AxonASP) Provision(ctx caddy.Context) error {
 			a.logger.Warn("Failed to load global.asa", zap.Error(err), zap.String("path", a.GlobalAsaPath))
 		} else {
 			a.logger.Info("Loaded global.asa", zap.String("path", a.GlobalAsaPath))
-			// Execute Application_OnStart using a dummy host to initialize state
+			// Execute Application_OnStart using a dummy host bound to this site's session store
 			req, _ := http.NewRequest("GET", "http://localhost/", nil)
-			dummyHost := NewCaddyWebHost(&dummyResponseWriter{}, req, a, webRoot)
+			dummyHost := newCaddyWebHostWithStore(&dummyResponseWriter{}, req, a, webRoot, siteSessionStore)
 			_ = a.globalASA.ExecuteApplicationOnStart(dummyHost)
+			if dummyHost.session != nil {
+				_ = dummyHost.session.Delete()
+			}
 		}
 	}
 
@@ -374,10 +397,11 @@ func (a *AxonASP) Validate() error {
 }
 
 // Cleanup releases every resource owned by this handler when Caddy unloads or
-// reloads the module: the bytecode cache invalidator, the pooled VM instances
-// and the G3AxonLive background sweeper. This keeps configuration reloads from
-// stacking idle VM workers and goroutines in the process.
+// reloads the module: per-site session auto-flush sweepers, the bytecode cache
+// invalidator, the pooled VM instances and the G3AxonLive background sweeper.
+// This keeps configuration reloads from stacking idle VM workers and goroutines in the process.
 func (a *AxonASP) Cleanup() error {
+	a.stopSessionStores()
 	if a.scriptCache != nil {
 		a.scriptCache.StopInvalidator()
 	}
@@ -506,7 +530,7 @@ func (a *AxonASP) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if isAxonLiveEndpoint(path) {
 		if a.isG3AxonLiveActive() {
 			siteTemp := a.resolveSiteTempDir(r)
-			a.setupSiteTempDir(siteTemp)
+			_ = a.ensureSiteSessionStore(siteTemp)
 			return a.handleAxonLive(w, r)
 		}
 	}
@@ -536,7 +560,7 @@ func (a *AxonASP) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	}
 
 	siteTemp := a.resolveSiteTempDir(r)
-	a.setupSiteTempDir(siteTemp)
+	_ = a.ensureSiteSessionStore(siteTemp)
 
 	return a.executeASPFile(w, r, webRoot, aspPath)
 }
@@ -717,6 +741,7 @@ type CaddyWebHost struct {
 	sessionEnabled bool
 	engineMode     axonvm.EngineMode
 	site           *AxonASP
+	sessionStore   *asp.SessionStore
 }
 
 func (h *CaddyWebHost) Response() *asp.Response        { return h.response }
@@ -782,8 +807,18 @@ func (h *CaddyWebHost) ExecuteASPFile(absPath string) error {
 	return childVM.Run()
 }
 
+// NewCaddyWebHost creates an ASP host environment bound to the site's isolated session store.
 func NewCaddyWebHost(w http.ResponseWriter, r *http.Request, site *AxonASP, webRoot string) *CaddyWebHost {
-	session, isNew := loadOrCreateSession(r)
+	var store *asp.SessionStore
+	if site != nil {
+		store = site.sessionStoreForRequest(r)
+	}
+	return newCaddyWebHostWithStore(w, r, site, webRoot, store)
+}
+
+// newCaddyWebHostWithStore creates an ASP host environment using the provided session store.
+func newCaddyWebHostWithStore(w http.ResponseWriter, r *http.Request, site *AxonASP, webRoot string, store *asp.SessionStore) *CaddyWebHost {
+	session, isNew := loadOrCreateSession(store, r)
 
 	host := &CaddyWebHost{
 		response:       asp.NewResponse(w),
@@ -794,6 +829,7 @@ func NewCaddyWebHost(w http.ResponseWriter, r *http.Request, site *AxonASP, webR
 		sessionEnabled: true,
 		engineMode:     axonvm.EngineModeDefault,
 		site:           site,
+		sessionStore:   store,
 	}
 
 	host.response.SetRequest(r)
@@ -906,7 +942,13 @@ func (h *CaddyWebHost) PersistSession() {
 	}
 	if h.session.IsAbandoned() {
 		_ = h.session.Delete()
-		newSession, err := asp.CreateSession()
+		var newSession *asp.Session
+		var err error
+		if h.sessionStore != nil {
+			newSession, err = h.sessionStore.CreateSession()
+		} else {
+			newSession, err = asp.CreateSession()
+		}
 		if err == nil {
 			h.session = newSession
 			h.setSessionCookie()
@@ -931,12 +973,21 @@ func (z *zapLogWriter) Write(p []byte) (n int, err error) {
 
 // Response and request helpers
 
-func loadOrCreateSession(r *http.Request) (*asp.Session, bool) {
+func loadOrCreateSession(store *asp.SessionStore, r *http.Request) (*asp.Session, bool) {
 	var sessionID string
 	if cookie, err := r.Cookie("ASPSESSIONID"); err == nil && cookie != nil {
 		sessionID = cookie.Value
 	}
-	session, isNew, err := asp.GetOrCreateSession(sessionID)
+	var (
+		session *asp.Session
+		isNew   bool
+		err     error
+	)
+	if store != nil {
+		session, isNew, err = store.GetOrCreateSession(sessionID)
+	} else {
+		session, isNew, err = asp.GetOrCreateSession(sessionID)
+	}
 	if err != nil {
 		return asp.NewSession(), true
 	}
@@ -1144,6 +1195,110 @@ func (a *AxonASP) setupSiteTempDir(siteTemp string) {
 		a.config.Set("global.temp_dir", siteTemp)
 	}
 	asp.SetSessionStorageDir(sessionsDir)
+}
+
+// resolveCleanSessionsOnStartup reads global.clean_sessions_on_startup from the site's config or global config.
+func (a *AxonASP) resolveCleanSessionsOnStartup() bool {
+	if a != nil && a.config != nil {
+		return a.config.GetBool("global.clean_sessions_on_startup")
+	}
+	return axonconfig.NewViper().GetBool("global.clean_sessions_on_startup")
+}
+
+// resolveSessionAutoFlushSeconds reads global.session_flush_interval_seconds with a positive default fallback.
+func (a *AxonASP) resolveSessionAutoFlushSeconds() int {
+	var flushSeconds int
+	if a != nil && a.config != nil {
+		flushSeconds = a.config.GetInt("global.session_flush_interval_seconds")
+	} else {
+		flushSeconds = axonconfig.NewViper().GetInt("global.session_flush_interval_seconds")
+	}
+	if flushSeconds > 0 {
+		return flushSeconds
+	}
+	return defaultSessionAutoFlushSeconds
+}
+
+func (a *AxonASP) getSessionRegistry() *siteSessionRegistry {
+	sessionRegistryInitMu.Lock()
+	defer sessionRegistryInitMu.Unlock()
+	if a.sessionStores == nil {
+		a.sessionStores = &siteSessionRegistry{
+			stores: make(map[string]*asp.SessionStore),
+		}
+	}
+	return a.sessionStores
+}
+
+// ensureSiteSessionStore returns the isolated SessionStore for siteTemp, initializing directories,
+// startup cleanup, and periodic expiration sweeping on first access.
+func (a *AxonASP) ensureSiteSessionStore(siteTemp string) *asp.SessionStore {
+	sessionsDir := filepath.Clean(filepath.Join(siteTemp, "sessions"))
+	reg := a.getSessionRegistry()
+
+	reg.mu.RLock()
+	if store, ok := reg.stores[sessionsDir]; ok {
+		reg.mu.RUnlock()
+		return store
+	}
+	reg.mu.RUnlock()
+
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+
+	if store, ok := reg.stores[sessionsDir]; ok {
+		return store
+	}
+
+	a.setupSiteTempDir(siteTemp)
+
+	store := asp.NewSessionStore(sessionsDir)
+	if a.resolveCleanSessionsOnStartup() {
+		_ = store.CleanStorageDir()
+	} else {
+		_ = store.FlushRegisteredSessions(false)
+	}
+
+	intervalSeconds := a.sessionAutoFlushSeconds
+	if intervalSeconds <= 0 {
+		intervalSeconds = a.resolveSessionAutoFlushSeconds()
+	}
+	store.StartAutoFlush(time.Duration(intervalSeconds) * time.Second)
+	reg.stores[sessionsDir] = store
+	return store
+}
+
+// sessionStoreForRequest resolves and initializes the SessionStore for an incoming HTTP request.
+func (a *AxonASP) sessionStoreForRequest(r *http.Request) *asp.SessionStore {
+	return a.ensureSiteSessionStore(a.resolveSiteTempDir(r))
+}
+
+// stopSessionStores stops all background session flushers owned by this handler and flushes active sessions.
+func (a *AxonASP) stopSessionStores() {
+	sessionRegistryInitMu.Lock()
+	reg := a.sessionStores
+	sessionRegistryInitMu.Unlock()
+	if reg == nil {
+		return
+	}
+
+	reg.mu.Lock()
+	if len(reg.stores) == 0 {
+		reg.mu.Unlock()
+		return
+	}
+	stores := make([]*asp.SessionStore, 0, len(reg.stores))
+	for _, store := range reg.stores {
+		if store != nil {
+			stores = append(stores, store)
+		}
+	}
+	reg.stores = make(map[string]*asp.SessionStore)
+	reg.mu.Unlock()
+
+	for _, store := range stores {
+		store.StopAutoFlush()
+	}
 }
 
 func resolveDefaultASPPath(webRoot, requestPath string) (string, bool) {
