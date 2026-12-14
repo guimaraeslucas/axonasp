@@ -307,6 +307,53 @@ func normalizeNames(values []string) []string {
 	return cleaned
 }
 
+// isCaseInsensitiveFS reports whether the host OS uses a case-insensitive filesystem by default.
+func isCaseInsensitiveFS() bool {
+	return runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+}
+
+// isPathWithinPrefix reports whether absPath equals prefix or sits inside it.
+func isPathWithinPrefix(absPath string, prefix string) bool {
+	if absPath == "" || prefix == "" {
+		return false
+	}
+	if isCaseInsensitiveFS() {
+		if strings.EqualFold(absPath, prefix) {
+			return true
+		}
+		if strings.HasSuffix(prefix, string(os.PathSeparator)) {
+			return len(absPath) >= len(prefix) && strings.EqualFold(absPath[:len(prefix)], prefix)
+		}
+		return len(absPath) > len(prefix) && absPath[len(prefix)] == os.PathSeparator && strings.EqualFold(absPath[:len(prefix)], prefix)
+	}
+	if absPath == prefix {
+		return true
+	}
+	if strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		return strings.HasPrefix(absPath, prefix)
+	}
+	return len(absPath) > len(prefix) && absPath[len(prefix)] == os.PathSeparator && absPath[:len(prefix)] == prefix
+}
+
+// appendUniqueBlockedPrefix cleans and appends candidate to resolved if not already present.
+func appendUniqueBlockedPrefix(resolved []string, candidate string) []string {
+	cleaned := filepath.Clean(candidate)
+	if cleaned == "" {
+		return resolved
+	}
+	caseInsensitive := isCaseInsensitiveFS()
+	for _, existing := range resolved {
+		if caseInsensitive {
+			if strings.EqualFold(existing, cleaned) {
+				return resolved
+			}
+		} else if existing == cleaned {
+			return resolved
+		}
+	}
+	return append(resolved, cleaned)
+}
+
 // buildBlockedDirPrefixes resolves blocked directories into absolute normalized paths.
 func buildBlockedDirPrefixes(blockedDirs []string) []string {
 	resolved := make([]string, 0, len(blockedDirs))
@@ -319,8 +366,9 @@ func buildBlockedDirPrefixes(blockedDirs []string) []string {
 		if err != nil {
 			continue
 		}
-		if !slices.Contains(resolved, absPath) {
-			resolved = append(resolved, absPath)
+		resolved = appendUniqueBlockedPrefix(resolved, absPath)
+		if evalPath, evalErr := filepath.EvalSymlinks(absPath); evalErr == nil && evalPath != "" {
+			resolved = appendUniqueBlockedPrefix(resolved, evalPath)
 		}
 	}
 	return resolved
@@ -586,6 +634,16 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(blockedDirPrefixes) > 0 || len(BlockedExtensions) > 0 || len(BlockedFiles) > 0 {
+		if realPath, evalErr := filepath.EvalSymlinks(absPath); evalErr == nil && realPath != "" {
+			cleanReal := filepath.Clean(realPath)
+			if isBlockedDirectory(cleanReal) || isBlockedExtension(strings.ToLower(filepath.Ext(cleanReal))) || isBlockedFile(strings.ToLower(filepath.Base(cleanReal))) {
+				serveErrorPage(w, r, http.StatusNotFound)
+				return
+			}
+		}
+	}
+
 	if info.IsDir() {
 		if !strings.HasSuffix(path, "/") {
 			redirectPath := r.URL.Path + "/"
@@ -607,11 +665,14 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 				// Default pages are synthesized from a fixed lowercase list; resolve
 				// the real on-disk casing so implicit and explicit routes compile
 				// the same physical file with the same canonical source name.
+				target := candidate
 				if canonical, canonicalErr := axonvm.CanonicalizePhysicalPath(candidate); canonicalErr == nil {
-					fullPath = canonical
-				} else {
-					fullPath = candidate
+					target = canonical
 				}
+				if isBlockedDirectory(target) || isBlockedExtension(strings.ToLower(filepath.Ext(target))) || isBlockedFile(strings.ToLower(filepath.Base(target))) {
+					continue
+				}
+				fullPath = target
 				foundDefault = true
 				break
 			}
@@ -667,8 +728,12 @@ func isBlockedFile(baseName string) bool {
 
 // isBlockedDirectory reports whether a requested absolute path belongs to any blocked directory.
 func isBlockedDirectory(absPath string) bool {
+	if len(blockedDirPrefixes) == 0 {
+		return false
+	}
+	cleaned := filepath.Clean(absPath)
 	for _, prefix := range blockedDirPrefixes {
-		if absPath == prefix || strings.HasPrefix(absPath, prefix+string(os.PathSeparator)) {
+		if isPathWithinPrefix(cleaned, prefix) {
 			return true
 		}
 	}
