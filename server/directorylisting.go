@@ -119,6 +119,11 @@ func (d *DirectoryListingRenderer) Render(w http.ResponseWriter, r *http.Request
 			if err == nil && isBlockedDirectory(childAbs) {
 				continue
 			}
+			if err == nil && entry.Type()&os.ModeSymlink != 0 {
+				if resolved, evalErr := filepath.EvalSymlinks(childAbs); evalErr == nil && isBlockedDirectory(resolved) {
+					continue
+				}
+			}
 			if strings.EqualFold(name, ".") || strings.EqualFold(name, "..") {
 				continue
 			}
