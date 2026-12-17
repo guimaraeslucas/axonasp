@@ -25,7 +25,15 @@ package axonvm
 // G3Zip is the disabled stub for the G3Zip library.
 type G3Zip struct{}
 
+// G3ZipEntry is the disabled stub for G3Zip archive item entries.
+type G3ZipEntry struct{}
+
 func (vm *VM) newG3ZipObject() Value {
+	panicLibraryDisabled("g3zip", "G3Zip library")
+	return Value{Type: VTEmpty}
+}
+
+func (vm *VM) newG3ZipObjectWithProgID(progID string) Value {
 	panicLibraryDisabled("g3zip", "G3Zip library")
 	return Value{Type: VTEmpty}
 }
@@ -34,6 +42,20 @@ func (z *G3Zip) DispatchPropertyGet(propertyName string) Value {
 	return Value{Type: VTEmpty}
 }
 
+func (z *G3Zip) DispatchPropertySet(propertyName string, args []Value) bool {
+	return false
+}
+
 func (z *G3Zip) DispatchMethod(methodName string, args []Value) Value {
+	return Value{Type: VTEmpty}
+}
+
+func (z *G3Zip) Close() {}
+
+func (e *G3ZipEntry) DispatchPropertyGet(propertyName string) Value {
+	return Value{Type: VTEmpty}
+}
+
+func (e *G3ZipEntry) DispatchMethod(methodName string, args []Value) Value {
 	return Value{Type: VTEmpty}
 }

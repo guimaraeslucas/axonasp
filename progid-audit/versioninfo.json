@@ -1,0 +1,41 @@
+{
+    "FixedFileInfo": {
+        "FileVersion": {
+            "Major": 2,
+            "Minor": 3,
+            "Patch": 0,
+            "Build": 0
+        },
+        "ProductVersion": {
+            "Major": 2,
+            "Minor": 3,
+            "Patch": 0,
+            "Build": 0
+        },
+        "FileFlagsMask": "3f",
+        "FileFlags ": "00",
+        "FileOS": "040004",
+        "FileType": "01",
+        "FileSubType": "00"
+    },
+    "StringFileInfo": {
+        "Comments": "G3Pix AxonASP ProgID Audit - https://g3pix.com.br/axonasp",
+        "CompanyName": "G3Pix",
+        "FileDescription": "G3Pix AxonASP ProgID Audit",
+        "FileVersion": "2.3",
+        "InternalName": "AxonASP",
+        "LegalCopyright": "G3Pix Ltda. All rights reserved.",
+        "LegalTrademarks": "G3Pix is a registered trademark of G3Pix Ltda",
+        "OriginalFilename": "axonasp-progid-audit.exe",
+        "PrivateBuild": "",
+        "ProductName": "AxonASP ProgID Audit",
+        "ProductVersion": "v2.3.0.0",
+        "SpecialBuild": ""
+    },
+    "VarFileInfo": {
+        "Translation": {
+            "LangID": "0409",
+            "CharsetID": "04B0"
+        }
+    }
+}

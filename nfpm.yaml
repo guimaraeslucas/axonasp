@@ -31,6 +31,8 @@ contents:
     dst: /opt/axonasp/axonasp-mcp
   - src: ./axonasp-testsuite
     dst: /opt/axonasp/axonasp-testsuite
+  - src: ./axonasp-progid-audit
+    dst: /opt/axonasp/axonasp-progid-audit
   - src: ./axonasp-service
     dst: /opt/axonasp/axonasp-service
   - src: ./axonasp-admin
@@ -101,6 +103,9 @@ contents:
     type: symlink
   - src: /opt/axonasp/axonasp-testsuite
     dst: /usr/bin/axonasp-testsuite
+    type: symlink
+  - src: /opt/axonasp/axonasp-progid-audit
+    dst: /usr/bin/axonasp-progid-audit
     type: symlink
   - src: /opt/axonasp/axonhta
     dst: /usr/bin/axonhta

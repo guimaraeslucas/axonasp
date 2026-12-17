@@ -1,6 +1,6 @@
 module g3pix.com.br/axonasp/caddy
 
-go 1.27.2
+go 1.27.5
 
 replace g3pix.com.br/axonasp/v2 => ../
 

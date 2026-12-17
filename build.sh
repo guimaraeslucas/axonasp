@@ -114,16 +114,16 @@ cd "$SCRIPT_DIR" || exit 1
 # Clean previous builds
 if [ "$CLEAN" -eq 1 ]; then
     write_info "Cleaning previous builds..."
-    rm -f axonasp-http.exe axonasp-fastcgi.exe axonasp-cli.exe axonasp-testsuite.exe axonasp-mcp.exe axonasp-service.exe axonasp-admin.exe axonhta.exe axonasp-http axonasp-fastcgi axonasp-cli axonasp-testsuite axonasp-mcp axonasp-service axonasp-admin axonhta
+    rm -f axonasp-http.exe axonasp-fastcgi.exe axonasp-cli.exe axonasp-testsuite.exe axonasp-mcp.exe axonasp-service.exe axonasp-admin.exe axonhta.exe axonasp-progid-audit.exe axonasp-http axonasp-fastcgi axonasp-cli axonasp-testsuite axonasp-mcp axonasp-service axonasp-admin axonhta axonasp-progid-audit
     rm -rf build
     write_success "Cleaned."
     echo ""
 fi
 
 # Targets
-TARGET_LABELS=("HTTP Server" "FastCGI Server" "CLI" "Test Suite" "MCP" "Service Wrapper" "Admin Tool" "HTA Desktop")
-TARGET_OUTPUTS=("axonasp-http" "axonasp-fastcgi" "axonasp-cli" "axonasp-testsuite" "axonasp-mcp" "axonasp-service" "axonasp-admin" "axonhta")
-TARGET_SOURCES=("./server" "./fastcgi" "./cli" "./testsuite" "./mcp" "./service" "./admin" "./axonhta")
+TARGET_LABELS=("HTTP Server" "FastCGI Server" "CLI" "Test Suite" "MCP" "Service Wrapper" "Admin Tool" "HTA Desktop" "ProgID Audit")
+TARGET_OUTPUTS=("axonasp-http" "axonasp-fastcgi" "axonasp-cli" "axonasp-testsuite" "axonasp-mcp" "axonasp-service" "axonasp-admin" "axonhta" "axonasp-progid-audit")
+TARGET_SOURCES=("./server" "./fastcgi" "./cli" "./testsuite" "./mcp" "./service" "./admin" "./axonhta" "./progid-audit")
 
 BUILD_SUCCESS=true
 
@@ -272,7 +272,7 @@ if [ "$BUILD_SUCCESS" = true ]; then
     echo -e " ${WHITE} Executables:${NC}"
 
     # List root executables
-    for file in axonasp-http axonasp-fastcgi axonasp-cli axonasp-testsuite axonasp-mcp axonasp-service axonasp-admin axonhta; do
+    for file in axonasp-http axonasp-fastcgi axonasp-cli axonasp-testsuite axonasp-mcp axonasp-service axonasp-admin axonhta axonasp-progid-audit; do
         if [ -f "$file" ]; then echo -e "    - ${CYAN}$file${NC}"; fi
     done
 
@@ -293,6 +293,7 @@ if [ "$BUILD_SUCCESS" = true ]; then
     echo -e "    ${DARKGRAY}Service     : ./axonasp-service install|start|stop|uninstall${NC}"
     echo -e "    ${DARKGRAY}Admin Tool  : ./axonasp-admin${NC}"
     echo -e "    ${DARKGRAY}HTA Desktop : ./axonhta --app ./axonhta/HTAtest/axonhta-todo-app${NC}"
+    echo -e "    ${DARKGRAY}ProgID Audit: ./axonasp-progid-audit ./www${NC}"
     
     echo -e "${MAGENTA}=======================================================${NC}"
     echo ""

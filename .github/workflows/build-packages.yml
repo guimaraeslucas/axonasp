@@ -119,6 +119,7 @@ jobs:
           build_one "axonasp-admin$EXT"     admin
           build_one "axonasp-service$EXT"   service
           build_one "axonasp-testsuite$EXT" testsuite
+          build_one "axonasp-progid-audit$EXT" progid-audit
           # Build axonhta — output to .tmp first to avoid Go placing the
           # binary inside the ./axonhta/ source directory, then remove the
           # stale directory before renaming so mv doesn't descend into it.
@@ -278,7 +279,7 @@ jobs:
           STAGE="axonasp-macos-${ARCH}"
           mkdir -p "${STAGE}"
           cp axonasp-http axonasp-fastcgi axonasp-cli axonasp-mcp \
-             axonasp-admin axonasp-service axonasp-testsuite axonasp-fpm "${STAGE}/"
+             axonasp-admin axonasp-service axonasp-testsuite axonasp-progid-audit axonasp-fpm "${STAGE}/"
           [ -f axonhta ] && cp axonhta "${STAGE}/"
           cp -r www fpm/fpm.d config mcp resources LICENSE.txt \
                LEGAL-DISCLAIMER.md global.asa index.hta "${STAGE}/"
@@ -296,7 +297,7 @@ jobs:
           STAGE="axonasp-freebsd-${ARCH}"
           mkdir -p "${STAGE}"
           cp axonasp-http axonasp-fastcgi axonasp-cli axonasp-mcp \
-             axonasp-admin axonasp-service axonasp-testsuite axonasp-fpm "${STAGE}/"
+             axonasp-admin axonasp-service axonasp-testsuite axonasp-progid-audit axonasp-fpm "${STAGE}/"
           [ -f axonhta ] && cp axonhta "${STAGE}/"
           cp -r www config fpm/fpm.d resources mcp LICENSE.txt LEGAL-DISCLAIMER.md global.asa index.hta "${STAGE}/"
           tar -cJf "axonasp-freebsd-${VERSION}-${ARCH}.tar.xz" "${STAGE}/"
@@ -442,7 +443,7 @@ jobs:
           cat > scripts/postinstall <<'SCRIPT'
           #!/bin/bash
           set -e
-          for bin in axonasp-http axonasp-fastcgi axonasp-cli axonasp-mcp axonasp-admin axonasp-service axonasp-testsuite axonasp-fpm; do
+          for bin in axonasp-http axonasp-fastcgi axonasp-cli axonasp-mcp axonasp-admin axonasp-service axonasp-testsuite axonasp-progid-audit axonasp-fpm; do
               if [ -f "/opt/axonasp/$bin" ]; then
                   ln -sf "/opt/axonasp/$bin" "/usr/local/bin/$bin"
               fi

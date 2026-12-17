@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/license-MPL-green.svg" alt="License"/>
 </p>
 
-Welcome to **AxonASP 2.3**, the definitive high-performance runtime for executing Microsoft Classic ASP, VBScript, and JavaScript in GoLang. If you are looking for how to run Classic ASP on Linux or modernize legacy applications within a Docker container, AxonASP provides a robust, zero-allocation VM architecture tailored for modern infrastructure.
+Welcome to **AxonASP 2.3**, the definitive high-performance runtime for executing Microsoft Classic ASP, VBScript, and JavaScript in GoLang. If you are looking for how to run Classic ASP on Linux/Mac or modernize legacy applications within a Docker container, AxonASP provides a robust, zero-allocation VM architecture tailored for modern infrastructure.
 
 ## 🚀 Why AxonASP?
 
@@ -37,6 +37,15 @@ AxonASP extends standard ASP with native Go libraries, giving you enterprise pow
 - **And much more...** Over 60 custom Axon functions are available to extend ASP's capabilities.
 
 For a full list of libraries and documentation on how to use them, please read our extensive manual at [`./www/manual/`](www/manual/) and explore our website at [https://g3pix.com.br/axonasp](https://g3pix.com.br/axonasp), where you will find pages running in AxonASP 2.3 and also our WASM Playground.
+
+## 🔍 Pre-Migration ProgID Audit (`axonasp-progid-audit`)
+
+AxonASP includes `axonasp-progid-audit` (`./progid-audit`), a static scanner that inspects Classic ASP source trees for `Server.CreateObject`, `CreateObject`, `ActiveXObject`, `GetObject`, and `<object progid>` usages before runtime. It helps developers immediately identify which COM components in a legacy codebase are already supported by AxonASP (including compatibility aliases) and which unsupported ProgIDs still need to be implemented in Go or replaced:
+
+```bash
+./axonasp-progid-audit ./your-asp-app
+./axonasp-progid-audit -list-supported
+```
 
 ## 🎨 AxonLive with Visual Application Builder
 
@@ -122,7 +131,7 @@ docker compose up -d
 
 ### Building from Source
 
-Prerequisites: GoLang 1.26+ (if building from source)
+Prerequisites: GoLang 1.27+ (if building from source)
 
 Use the provided build scripts to compile AxonASP for your target architecture:
 
@@ -149,13 +158,13 @@ Nightly releases are made available thanks to [@jeffreyheping](https://github.co
 
 ## License 📝
 
-This project is licensed under the MPL 2.0 License - see the [LICENSE.txt](LICENSE.txt) file for details. If you use this software in other projects, let us know, as it is good to improve the visibility of AxonASP in the community.
+This project is licensed under the MPL 2.0 License - see the [LICENSE.txt](LICENSE.txt) file for details. If you use this software in other projects, please **let us know**, as it is good to improve the visibility of AxonASP in the community.
 
 ## Contributing to AxonASP 🤝
 
 While not mandatory, we warmly encourage you to contribute to the AxonASP project. If you develop new components or libraries, *please consider sharing* your implementation with the community; your contributions help maintain, improve, and expand our ecosystem.
 
-If you find bugs, security vulnerabilities, or have suggestions for new features, **please report them** via GitHub Issues. We welcome your feedback and will do our best to address your concerns promptly.
+If you find bugs, security vulnerabilities, or have suggestions for new features, **please report them** via GitHub Security Advisories or e-mail. We welcome your feedback and will do our best to address your concerns promptly.
 
 As an open-source project, AxonASP relies on community support to remain active. Maintenance and infrastructure costs are currently funded personally by the lead developer. Your support—whether through code contributions, bug reports, security patches, or financial donations—is vital to our continued growth. 
 
@@ -196,7 +205,7 @@ Thanks goes to these wonderful people:
 ---
 
 <p align="center">
-  <strong>Built with ❤️ by G3Pix</strong>
+  <strong>Built with ❤️ by G3pix</strong>
   <br>
   Making Classic ASP modern, fast, and cross-platform
 </p>

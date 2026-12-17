@@ -53,7 +53,8 @@ RUN if [ -z "$VERSION" ]; then \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o axonasp-mcp ./mcp && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o axonasp-admin ./admin && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o axonasp-fpm ./fpm && \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o axonasp-testsuite ./testsuite
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o axonasp-testsuite ./testsuite && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o axonasp-progid-audit ./progid-audit
 
 
 # ─── Stage 2: Runtime ─────────────────────────────────────────────────────────
@@ -80,6 +81,7 @@ COPY --from=builder /build/axonasp-mcp ./axonasp-mcp
 COPY --from=builder /build/axonasp-fpm ./axonasp-fpm
 COPY --from=builder /build/axonasp-testsuite ./axonasp-testsuite
 COPY --from=builder /build/axonasp-admin ./axonasp-admin
+COPY --from=builder /build/axonasp-progid-audit ./axonasp-progid-audit
 
 
 COPY --from=builder /build/config/ ./config/

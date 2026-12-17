@@ -66,6 +66,7 @@ Source: "axonasp-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "axonasp-fastcgi.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "axonasp-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "axonasp-testsuite.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "axonasp-progid-audit.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "axonasp-service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "axonhta.exe"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -88,6 +89,7 @@ Source: "mcp\*"; DestDir: "{app}\mcp\"; Flags: ignoreversion recursesubdirs crea
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
 Name: "{group}\{#MyAppName} CLI"; Filename: "{app}\axonasp-cli.exe"; WorkingDir: "{app}"
 Name: "{group}\{#MyAppName} TestSuite"; Filename: "{app}\axonasp-testsuite.exe"; WorkingDir: "{app}"
+Name: "{group}\{#MyAppName} ProgID Audit"; Filename: "{app}\axonasp-progid-audit.exe"; WorkingDir: "{app}"
 Name: "{group}\{#MyAppName} MCP"; Filename: "{app}\axonasp-mcp.exe"; WorkingDir: "{app}"
 Name: "{group}\{#MyAppName} Configuration Manager"; Filename: "{app}\axonasp-admin.exe"; WorkingDir: "{app}"
 Name: "{group}\{#MyAppName} HTA"; Filename: "{app}\axonhta.exe"; WorkingDir: "{app}"

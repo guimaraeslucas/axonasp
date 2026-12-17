@@ -371,6 +371,7 @@ type VM struct {
 	g3filesItems                   map[int64]*G3Files
 	g3templateItems                map[int64]*G3Template
 	g3zipItems                     map[int64]*G3Zip
+	g3zipEntryItems                map[int64]*G3ZipEntry
 	g3zlibItems                    map[int64]*G3ZLIB
 	g3tarItems                     map[int64]*G3TAR
 	g3zstdItems                    map[int64]*G3ZSTD
@@ -760,6 +761,7 @@ func NewVM(bytecode []byte, constants []Value, globalCount int) *VM {
 		g3filesItems:                   make(map[int64]*G3Files),
 		g3templateItems:                make(map[int64]*G3Template),
 		g3zipItems:                     make(map[int64]*G3Zip),
+		g3zipEntryItems:                make(map[int64]*G3ZipEntry),
 		g3zlibItems:                    make(map[int64]*G3ZLIB),
 		g3tarItems:                     make(map[int64]*G3TAR),
 		fileIOItems:                    make(map[int]*os.File),
@@ -1866,6 +1868,7 @@ func (vm *VM) syncExecuteGlobalState(child *VM) {
 	vm.g3filesItems = child.g3filesItems
 	vm.g3templateItems = child.g3templateItems
 	vm.g3zipItems = child.g3zipItems
+	vm.g3zipEntryItems = child.g3zipEntryItems
 	vm.g3zlibItems = child.g3zlibItems
 	vm.g3tarItems = child.g3tarItems
 	vm.g3zstdItems = child.g3zstdItems
@@ -6650,6 +6653,9 @@ func (vm *VM) dispatchNativeCall(objID int64, member string, args []Value) Value
 	if g3zipObject, exists := vm.g3zipItems[objID]; exists {
 		return g3zipObject.DispatchMethod(member, args)
 	}
+	if g3zipEntry, exists := vm.g3zipEntryItems[objID]; exists {
+		return g3zipEntry.DispatchMethod(member, args)
+	}
 	if g3zlibObject, exists := vm.g3zlibItems[objID]; exists {
 		return g3zlibObject.DispatchMethod(member, args)
 	}
@@ -7447,6 +7453,9 @@ func (vm *VM) dispatchNativeCall(objID int64, member string, args []Value) Value
 				if progIDKey == "g3zip" {
 					return vm.newG3ZipObject()
 				}
+				if progIDKey == "aspzip.easyzip" || progIDKey == "xstandard.zip" {
+					return vm.newG3ZipObjectWithProgID(progIDKey)
+				}
 				if progIDKey == "g3zlib" {
 					return vm.newG3ZLIBObject()
 				}
@@ -8155,6 +8164,9 @@ func (vm *VM) dispatchMemberGet(target Value, member string) Value {
 	if g3zipObject, exists := vm.g3zipItems[target.Num]; exists {
 		return g3zipObject.DispatchPropertyGet(member)
 	}
+	if g3zipEntry, exists := vm.g3zipEntryItems[target.Num]; exists {
+		return g3zipEntry.DispatchPropertyGet(member)
+	}
 	if g3zlibObject, exists := vm.g3zlibItems[target.Num]; exists {
 		return g3zlibObject.DispatchPropertyGet(member)
 	}
@@ -8655,6 +8667,10 @@ func (vm *VM) dispatchMemberSet(objID int64, member string, val Value) {
 
 	if g3filesObject, exists := vm.g3filesItems[objID]; exists {
 		g3filesObject.DispatchPropertySet(member, []Value{val})
+		return
+	}
+	if g3zipObject, exists := vm.g3zipItems[objID]; exists {
+		g3zipObject.DispatchPropertySet(member, []Value{val})
 		return
 	}
 
