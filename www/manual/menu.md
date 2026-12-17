@@ -1031,6 +1031,7 @@
     * [ASP Example Applications](md/examples/asp-examples.md)
 * Tools
     * [Database Convert](md/tools/database-convert.md)
+    * [ProgID Audit](md/tools/progid-audit.md)
 * Authoring
     * [Write Manual Pages](md/authoring/write-manual-pages.md)
     * [Program Classic ASP with LLMs](md/authoring/llm-classic-asp-coding.md)
