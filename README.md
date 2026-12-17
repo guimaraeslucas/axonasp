@@ -38,6 +38,15 @@ AxonASP extends standard ASP with native Go libraries, giving you enterprise pow
 
 For a full list of libraries and documentation on how to use them, please read our extensive manual at [`./www/manual/`](www/manual/) and explore our website at [https://g3pix.com.br/axonasp](https://g3pix.com.br/axonasp), where you will find pages running in AxonASP 2.3 and also our WASM Playground.
 
+## 🔍 Pre-Migration ProgID Audit (`axonasp-progid-audit`)
+
+AxonASP includes `axonasp-progid-audit` (`./progid-audit`), a static scanner that inspects Classic ASP source trees for `Server.CreateObject`, `CreateObject`, `ActiveXObject`, `GetObject`, and `<object progid>` usages before runtime. It helps developers immediately identify which COM components in a legacy codebase are already supported by AxonASP (including compatibility aliases) and which unsupported ProgIDs still need to be implemented in Go or replaced:
+
+```bash
+./axonasp-progid-audit ./your-asp-app
+./axonasp-progid-audit -list-supported
+```
+
 ## 🎨 AxonLive with Visual Application Builder
 
 **AxonLive** is a high-performance Reactive Component Framework built directly into the AxonASP Virtual Machine. It empowers developers to create dynamic, stateful, and highly responsive web applications using Classic ASP (VBScript or Server-Side JavaScript) without requiring full page reloads.

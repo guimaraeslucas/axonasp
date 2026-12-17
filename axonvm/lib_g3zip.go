@@ -38,6 +38,7 @@ type G3Zip struct {
 	reader  *zip.ReadCloser
 	path    string
 	mode    string // "r" for read, "w" for write
+	compat  *g3zipCompat
 }
 
 // newG3ZipObject instantiates the G3ZIP custom functions library.
@@ -62,7 +63,15 @@ func (z *G3Zip) DispatchPropertyGet(propertyName string) Value {
 		}
 		return NewInteger(0)
 	}
+	if val, ok := z.dispatchCompatPropertyGet(propertyName); ok {
+		return val
+	}
 	return z.DispatchMethod(propertyName, nil)
+}
+
+// DispatchPropertySet assigns compatibility alias properties on G3Zip.
+func (z *G3Zip) DispatchPropertySet(propertyName string, args []Value) bool {
+	return z.dispatchCompatPropertySet(propertyName, args)
 }
 
 // DispatchMethod provides O(1) string matching resolution.
@@ -134,6 +143,10 @@ func (z *G3Zip) DispatchMethod(methodName string, args []Value) Value {
 	case "close":
 		z.Close()
 		return NewBool(true)
+	}
+
+	if val, ok := z.dispatchCompatMethod(method, args); ok {
+		return val
 	}
 
 	return NewEmpty()

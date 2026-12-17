@@ -29,6 +29,8 @@
 // resolver in axonvm/lib_g3crypto.go. It assumes a default AxonASP build:
 // no lib_*_disabled build tags and a non-WASM target. Keep this list in
 // sync with axonvm/vm.go whenever a library is added or renamed there.
+//
+//go:generate goversioninfo -icon=icon_progid.ico -64=true
 package main
 
 import (
@@ -58,6 +60,7 @@ var supportedProgIDs = map[string]string{
 	"adox.catalog":               "ADOX.Catalog",
 	"asp.pdf":                    "ASP.PDF (alias of G3PDF)",
 	"aspupload":                  "AspUpload (alias of G3FileUploader)",
+	"aspzip.easyzip":             "ASPZip.EasyZip (alias of G3ZIP)",
 	"cdo.message":                "CDO.Message (alias of G3MAIL)",
 	"cdonts.newmail":             "CDONTS.NewMail (alias of G3MAIL)",
 	"collection":                 "Collection",
@@ -117,6 +120,7 @@ var supportedProgIDs = map[string]string{
 	"vbscript.regexp":            "VBScript.RegExp",
 	"winhttp.winhttprequest.5.1": "WinHttp.WinHttpRequest.5.1 (alias of MSXML2.ServerXMLHTTP)",
 	"wscript.shell":              "WScript.Shell",
+	"xstandard.zip":              "XStandard.Zip (alias of G3ZIP)",
 }
 
 // isSupportedProgID reports whether AxonASP can create the given ProgID,
@@ -815,7 +819,7 @@ func buildReport(opts options, result scanResult) string {
 	}
 
 	var report strings.Builder
-	report.WriteString("AxonASP ProgID Audit\n")
+	report.WriteString("G3pix ❖ AxonASP ProgID Audit\n")
 	fmt.Fprintf(&report, "Directory: %s\n", opts.dir)
 	fmt.Fprintf(&report, "Files scanned: %d\n", result.filesScanned)
 	fmt.Fprintf(&report, "ProgID usages found: %d (supported: %d, unsupported: %d, unresolved: %d)\n",

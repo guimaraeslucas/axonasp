@@ -655,6 +655,9 @@ func (vm *VM) ensureDynamicMaps() {
 	if vm.g3zipItems == nil {
 		vm.g3zipItems = make(map[int64]*G3Zip)
 	}
+	if vm.g3zipEntryItems == nil {
+		vm.g3zipEntryItems = make(map[int64]*G3ZipEntry)
+	}
 	if vm.g3zlibItems == nil {
 		vm.g3zlibItems = make(map[int64]*G3ZLIB)
 	}
@@ -981,7 +984,13 @@ func (vm *VM) resetDynamicMaps() {
 	clear(vm.g3imageItems)
 	clear(vm.g3filesItems)
 	clear(vm.g3templateItems)
+	for _, z := range vm.g3zipItems {
+		if z != nil {
+			z.Close()
+		}
+	}
 	clear(vm.g3zipItems)
+	clear(vm.g3zipEntryItems)
 	clear(vm.g3zlibItems)
 	clear(vm.g3tarItems)
 	clear(vm.g3zstdItems)

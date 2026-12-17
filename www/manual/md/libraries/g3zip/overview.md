@@ -13,6 +13,14 @@ Set zip = Server.CreateObject("G3ZIP")
 var zip = Server.CreateObject("G3ZIP");
 ```
 
+## Supported ProgIDs
+
+| ProgID | Notes |
+|---|---|
+| `G3ZIP` | Primary G3Pix AxonASP ProgID. |
+| `ASPZip.EasyZip` | Compatibility alias mapped to the G3ZIP object. |
+| `XStandard.Zip` | Compatibility alias mapped to the G3ZIP object. |
+
 ## Prerequisites
 - **File System Permissions**: The AxonASP process must have read/write access to the paths where archives are created or extracted.
 - **Path Resolution**: Relative paths are automatically resolved via `Server.MapPath` in a web context.
@@ -22,7 +30,7 @@ The G3ZIP object operates in two primary modes: **Read** and **Write**.
 - **Read Mode**: Initialized using the **Open** method. In this mode, you can inspect the archive content, retrieve file metadata, and extract files.
 - **Write Mode**: Initialized using the **Create** method. In this mode, you can build a new archive by adding existing files, entire directory structures, or custom text strings as virtual files.
 
-AxonASP exposes the ZIP library through a single `Server.CreateObject` ProgID. No additional compatibility aliases are implemented for this object.
+AxonASP resolves all supported ZIP ProgIDs to the same native `G3ZIP` object, exposing the primary `G3ZIP` API alongside compatibility layers for `ASPZip.EasyZip` and `XStandard.Zip`.
 
 The library ensures proper resource management by requiring a call to the **Close** method when operations are complete, which flushes buffers and releases file handles.
 
@@ -69,5 +77,51 @@ Else
 End If
 
 Set zip = Nothing
+%>
+```
+
+## ASPZip.EasyZip Compatibility
+
+Instantiate with `Server.CreateObject("ASPZip.EasyZip")` to run legacy EasyZIP workflows:
+
+- Queue file paths or wildcard patterns with `ArgsClear` and `ArgsAdd`, set `ZipFileName`, and call `Zip`, `UnZip`, or `RemoveZip`.
+- Inspect results via `Error`, `LastMessage`, and `SuccessCNT`, and read entries using `GetZipItemsCount` and `GetZipItem_*` methods.
+
+```asp
+<%
+Dim easyZip
+Set easyZip = Server.CreateObject("ASPZip.EasyZip")
+easyZip.ZipFileName = Server.MapPath("/downloads/archive.zip")
+easyZip.ArgsClear
+easyZip.ArgsAdd Server.MapPath("/data/*.txt")
+easyZip.Zip
+
+If easyZip.Error = 0 Then
+    Response.Write "Zipped " & easyZip.SuccessCNT & " file(s)."
+End If
+
+Set easyZip = Nothing
+%>
+```
+
+## XStandard.Zip Compatibility
+
+Instantiate with `Server.CreateObject("XStandard.Zip")` to use XStandard Zip operations:
+
+- Compress and extract archives with `Pack` and `UnPack`.
+- Inspect archive entries via `Contents(zipPath)`, which returns a collection of entry objects supporting `For Each`, `Count`, `Item(index)`, `Name`, `Path`, `Size`, `Date`, and `Type` (`1` for folder, `2` for file).
+- Rename or remove entries in place with `Move` and `Delete`, and check `ErrorCode` or `ErrorDescription` for status.
+
+```asp
+<%
+Dim xZip, item
+Set xZip = Server.CreateObject("XStandard.Zip")
+xZip.Pack Server.MapPath("/data/report.txt"), Server.MapPath("/downloads/xstd.zip")
+
+For Each item In xZip.Contents(Server.MapPath("/downloads/xstd.zip"))
+    Response.Write item.Path & item.Name & " (" & item.Size & " bytes)<br>"
+Next
+
+Set xZip = Nothing
 %>
 ```
